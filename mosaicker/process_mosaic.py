@@ -629,6 +629,7 @@ def raster_intersection2(cur_tif, next_tif, curr_glint_tif, next_glint_tif):
     if not result:
         # print('No glint found', result)
         clean_temp_files(temp_files)
+        print ('No result')
         return None, None
     if next_tif.endswith('.tif'):
         ext = '.tif'
@@ -640,6 +641,7 @@ def raster_intersection2(cur_tif, next_tif, curr_glint_tif, next_glint_tif):
     next_glint_tif_large = next_glint_tif.replace('.tif', '_aligned.tif')
     temp_files.extend([curr_tif_large, curr_glint_tif_large, next_tif_large, next_glint_tif_large])
     try:
+
         curr_gl = gdal_array.LoadFile(curr_glint_tif_large)
         curr = gdal_array.LoadFile(curr_tif_large)
         next_gl = gdal_array.LoadFile(next_glint_tif_large)
@@ -861,7 +863,7 @@ def order_files2(input_tif, next_tif, params=None):
     curr_glint_count, next_glint_count = raster_intersection2(
         input_tif, next_tif, curr_glint_tif, next_glint_tif
     )
-    print (curr_glint_count, next_glint_count)
+    print ('Current next glint', curr_glint_count, next_glint_count)
     # unintersect_count, intersection_count = raster_intersection2(next_tif, glint_tif)
     # print('Unintersect_count Intersection  ', unintersect_count, intersection_count)
     if next_glint_count is None:
@@ -1041,20 +1043,20 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     if params.overwrite:
         if os.path.isfile(final_gl_tif):
             os.remove(final_gl_tif)
-    if not os.path.isfile(final_gl_tif):
-        cmd = 'gdal_calc.py -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
-            img, glint_tif, operator, glint_min_value, nodata
-        )
-        call(cmd, shell=True)
-        # print (cmd)
-        # print('Glint tiff {} {}'.format(glint_tif, os.path.isfile(glint_tif)))
-        # project and set 0 to -9999 nodata value
+    # if not os.path.isfile(final_gl_tif):
+    cmd = 'gdal_calc.py -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
+        img, glint_tif, operator, glint_min_value, nodata
+    )
+    call(cmd, shell=True)
+    # print (cmd)
+    # print('Glint tiff {} {}'.format(glint_tif, os.path.isfile(glint_tif)))
+    # project and set 0 to -9999 nodata value
 
-        gdal_wrap = 'gdalwarp -q -srcnodata {} -dstnodata {} {} {}'.format(
-            SOURCE_NODATA, nodata, glint_tif, final_gl_tif)
+    gdal_wrap = 'gdalwarp -q -srcnodata {} -dstnodata {} "{}" "{}"'.format(
+        SOURCE_NODATA, nodata, glint_tif, final_gl_tif)
 
-        call(gdal_wrap, shell=True)
-
+    call(gdal_wrap, shell=True)
+    # print (gdal_wrap)
     # if buffer:
     #     tif_boundary =  final_gl_tif.replace('.tif', '.shp')
     #     cmd = 'gdal_polygonize.py "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
@@ -1179,7 +1181,7 @@ def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
             tif_files, params.resampling_method, params.overlapping_area_val,
             params.blend_dist, params.cell_size, params.fit, moz_saga_path
         )
-        print(cmd)
+        # print(cmd)
         result = call(cmd, shell=True)
 
     # if params is not None:
@@ -1561,31 +1563,34 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
             output_tifs[band_id] = []
         else:
 
-            # print('Order already exists: ', order_text)
+            if params.overwrite_order:  #
+                os.remove(order_text)
+                print('Removing order text: ', order_text)
+                output_tifs[band_id] = []
+            else:
+                with open(order_text, 'r') as order_file:
+                    txt_tiffs = order_file.read().replace('\n', '')
+                    txt_tiffs = txt_tiffs.split(',')
+                    if len(txt_tiffs) > 0:
+                        if not os.path.isfile(txt_tiffs[0]):  # if order file path is invalid if folder moved
+                            flight_folders = params.flight_folders.split(',')
+                            if len(flight_folders) < 1:
+                                continue
+                            txt_tiffs_fixed = []
+                            if flight_folders[0] in txt_tiffs[
+                                0]:  # TODO this link correction is only for the first flight folder
 
-            with open(order_text, 'r') as order_file:
-                txt_tiffs = order_file.read().replace('\n', '')
-                txt_tiffs = txt_tiffs.split(',')
-                if len(txt_tiffs) > 0:
-                    if not os.path.isfile(txt_tiffs[0]):  # if order file path is invalid if folder moved
-                        flight_folders = params.flight_folders.split(',')
-                        if len(flight_folders) < 1:
-                            continue
-                        txt_tiffs_fixed = []
-                        if flight_folders[0] in txt_tiffs[
-                            0]:  # TODO this link correction is only for the first flight folder
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(processing_path, flight_folders[0], os.path.basename(txt))
+                                    txt_tiffs_fixed.append(new_path)
 
-                            for txt in txt_tiffs:
-                                new_path = os.path.join(processing_path, flight_folders[0], os.path.basename(txt))
-                                txt_tiffs_fixed.append(new_path)
-
+                            else:
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(processing_path, os.path.basename(txt))
+                                    txt_tiffs_fixed.append(new_path)
+                            output_tifs[band_id] = txt_tiffs_fixed
                         else:
-                            for txt in txt_tiffs:
-                                new_path = os.path.join(processing_path, os.path.basename(txt))
-                                txt_tiffs_fixed.append(new_path)
-                        output_tifs[band_id] = txt_tiffs_fixed
-                    else:
-                        output_tifs[band_id] = txt_tiffs
+                            output_tifs[band_id] = txt_tiffs
 
 
     if len(output_tifs['1']) > 0:
@@ -2045,7 +2050,7 @@ def group_mosaic_files(tiffs, output_path, name, band_id, group_mosaic=False, pa
     return moz_group
 
 
-def save_ungrouped_orders(path, sub_dirs=None, input_name=None, output_name=None, params=None):
+def save_ungrouped_orders(path, sub_dirs=None, output_name=None, params=None):
     file_order = OrderedDict()
 
     combine_order_text = True
@@ -2313,11 +2318,11 @@ def mosaic_by_date(params):
         if is_date(os.path.basename(curr_path), 10):
             date_str = os.path.basename(curr_path)
 
-            paths = curr_path.split('/')
-            name = str('_'.join(paths[-2:]))
-            print (name, curr_path)
+            # paths = curr_path.split('/')
+            # name = str('_'.join(paths[-2:]))
+            # print ('name curr_path ', name, curr_path)
             save_ungrouped_orders(
-                curr_path, input_name=name,
+                curr_path,
                 output_name=date_str, params=params
             )
 

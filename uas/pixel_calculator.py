@@ -37,8 +37,9 @@ def align_rasters(rasters, output_suffix):
                                        str(dfGeoYUL), "-q", "-tr", xres, yres,
                                        vrt_file, tif_file])
             output_file = tif_file.replace(ext, output_suffix)
-            cmd = 'gdal_translate -q {} {}'.format(vrt_file, output_file)
+            cmd = 'gdal_translate -q "{}" "{}"'.format(vrt_file, output_file)
             subprocess.call(cmd, shell=True)
+            # print(cmd)
             try:
                 os.remove(vrt_file)
             except Exception as ex:
