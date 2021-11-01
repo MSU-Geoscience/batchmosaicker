@@ -196,6 +196,9 @@ class Ui_BatchMosaickerDialog(object):
         self.preview_mosaic_btn = QtWidgets.QPushButton(BatchMosaickerDialog)
         self.preview_mosaic_btn.setObjectName("preview_mosaic_btn")
         self.horizontalLayout_2.addWidget(self.preview_mosaic_btn)
+        self.clean_up_btn = QtWidgets.QPushButton(BatchMosaickerDialog)
+        self.clean_up_btn.setObjectName("clean_up_btn")
+        self.horizontalLayout_2.addWidget(self.clean_up_btn)
         self.buttonBox = QtWidgets.QDialogButtonBox(BatchMosaickerDialog)
         self.buttonBox.setOrientation(QtCore.Qt.Horizontal)
         self.buttonBox.setStandardButtons(QtWidgets.QDialogButtonBox.Abort|QtWidgets.QDialogButtonBox.Cancel|QtWidgets.QDialogButtonBox.Help|QtWidgets.QDialogButtonBox.Ok)
@@ -254,5 +257,6 @@ class Ui_BatchMosaickerDialog(object):
 "<p style=\" margin-top:0px; margin-bottom:0px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px;\"><span style=\" font-family:\'MS Shell Dlg 2\'; font-size:8pt;\">Copyright © 2020 </span><a href=\"http://www.datumhelper.com/\"><span style=\" font-family:\'MS Shell Dlg 2\'; font-size:8pt; text-decoration: underline; color:#0000ff;\">Wondimagegn Tesfaye Beshah and Dr. Padmanava Dash</span></a><span style=\" font-family:\'MS Shell Dlg 2\'; font-size:8pt;\">. All rights reserved.</span></p></body></html>"))
         self.tab_widget.setTabText(self.tab_widget.indexOf(self.tab), _translate("BatchMosaickerDialog", "About"))
         self.preview_mosaic_btn.setText(_translate("BatchMosaickerDialog", "Preview"))
+        self.clean_up_btn.setText(_translate("BatchMosaickerDialog", "Clean Up"))
 
 from PyQt5 import QtWebKitWidgets

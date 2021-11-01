@@ -17,6 +17,8 @@ def align_rasters(rasters, output_suffix):
         return False
     adfGeoTransform = hDataset.GetGeoTransform(can_return_null=True)
     for tif_file in rasters:
+        if tif_file is None:
+            return False
         if tif_file.endswith('.tif'):
             ext = '.tif'
             vrt_file = tif_file.replace('.tif', '.vrt')
@@ -33,17 +35,18 @@ def align_rasters(rasters, output_suffix):
                        adfGeoTransform[5] * hDataset.RasterYSize
             xres = str(abs(adfGeoTransform[1]))
             yres = str(abs(adfGeoTransform[5]))
-            subprocess.call(command + [str(dfGeoXUL), str(dfGeoYLR), str(dfGeoXLR),
-                                       str(dfGeoYUL), "-q", "-tr", xres, yres,
-                                       vrt_file, tif_file])
+            if not os.path.isfile(vrt_file):
+                subprocess.call(command + [str(dfGeoXUL), str(dfGeoYLR), str(dfGeoXLR),
+                                           str(dfGeoYUL), "-q", "-tr", xres, yres,
+                                           vrt_file, tif_file])
             output_file = tif_file.replace(ext, output_suffix)
             cmd = 'gdal_translate -q "{}" "{}"'.format(vrt_file, output_file)
             subprocess.call(cmd, shell=True)
             # print(cmd)
-            try:
-                os.remove(vrt_file)
-            except Exception as ex:
-                pass
+            # try:
+            #     os.remove(vrt_file)
+            # except Exception as ex:
+            #     pass
     return True
 
 

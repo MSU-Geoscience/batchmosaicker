@@ -240,25 +240,25 @@ class ProcessMosaic(QObject):
 
 
         if param.flight:
-            print (1, "Mosaicking by Flight started!")
+            # print (1, "Mosaicking by Flight started!")
             param.progress.emit("Mosaicking by flight started!")
             flight_complete = mosaic_by_flight(param)
             param.progress.emit("Mosaicking by flight finished!")
 
-            print(11, "Mosaicking by flight ended!")
+            # print(11, "Mosaicking by flight ended!")
         # print ('flight_complete',param.date, flight_complete, STOP_RUN)
         if param.date and flight_complete and not STOP_RUN:
-            print(2, "Mosaicking by date started!")
+            # print(2, "Mosaicking by date started!")
             param.progress.emit("Mosaicking by date started!")
             date_complete = mosaic_by_date(param)
             param.progress.emit("Mosaicking by date finished!")
-            print(22, "Mosaicking by date ended!")
+            # print(22, "Mosaicking by date ended!")
         # print('date_complete',param.mission, date_complete, STOP_RUN)
         if param.mission and date_complete and not STOP_RUN:
-            print(3, "Mosaicking by mission started!")
+            # print(3, "Mosaicking by mission started!")
             param.progress.emit("Mosaicking by mission started!")
             mosaic_by_mission(param)
-            print(33, "Mosaicking by mission ended!")
+            # print(33, "Mosaicking by mission ended!")
             param.progress.emit("Mosaicking by mission finished!")
         # self.blockSignals(True)
         # # self.progress_dlg.close()
@@ -857,6 +857,7 @@ def order_files2(input_tif, next_tif, params=None):
     next_glint_tif = process_for_glint(
         '>', next_tif, nodata, 'gl', params=params
     )
+
     # unintersect_count, intersection_count = raster_intersection(
     #     next_tif, glint_tif
     # )
@@ -874,10 +875,13 @@ def order_files2(input_tif, next_tif, params=None):
     # use decreasing order as most of the sun glint is hidden with reverse order
     else:
         order = [input_tif, next_tif]
-    # print(order)
-    curr_glint_tif_metadata = curr_glint_tif.replace('.tif', '.tif.aux.xml')
-    next_glint_tif_metadata = next_glint_tif.replace('.tif', '.tif.aux.xml')
-    temp_files = [curr_glint_tif_metadata, next_glint_tif_metadata, curr_glint_tif, next_glint_tif]
+    temp_files = [curr_glint_tif, next_glint_tif]
+    if curr_glint_tif is not None:
+        curr_glint_tif_metadata = curr_glint_tif.replace('.tif', '.tif.aux.xml')
+        temp_files.append(curr_glint_tif_metadata)
+    if next_glint_tif is not None:
+        next_glint_tif_metadata = next_glint_tif.replace('.tif', '.tif.aux.xml')
+        temp_files.append(next_glint_tif_metadata)
     clean_temp_files(temp_files)
 
     return order
@@ -1181,7 +1185,7 @@ def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
             tif_files, params.resampling_method, params.overlapping_area_val,
             params.blend_dist, params.cell_size, params.fit, moz_saga_path
         )
-        # print(cmd)
+        print(cmd)
         result = call(cmd, shell=True)
 
     # if params is not None:
@@ -1227,7 +1231,9 @@ def saga_to_geotiff(band_number, moz_saga_path, moz_tif_path, name, output_path)
                 cmd1 = 'gdal_translate -a_srs EPSG:32616 -of GTiff "{}" "{}" -a_nodata {}'.format(
                     moz_saga_path, moz_tif_path, nodata
                 )
+                print (cmd1)
                 call(cmd1, shell=True)
+
 
             if os.path.isfile(failed_text):
                 os.remove(failed_text)
@@ -1239,14 +1245,22 @@ def get_file_number(tif_file, position):
     Gets the tif file number which could be band number or serial number.
     :param tif_file: The tif file path from which the band number is obtained.
     :type tif_file: String
-    :param position: The position of the band number when split by underscore.
+    :param position: The position of the band number or file number when split by underscore. 2 = band number and 3=file number
     :type position: Integer
     :return: The number extracted according to the position
     :rtype: String
     """
     try:
-        integ = re.findall(r'\d+', os.path.basename(tif_file).split('_')[-1 * position])[0]
-        # print integ
+        integ = None
+        file_name = os.path.basename(tif_file).split('.')[0]
+        integers = [int(s) for s in file_name.split('_') if s.isdigit()]
+        # print (os.path.basename(tif_file).split('_'), integers)
+        if position == 2:
+            integ = integers[1]
+        if position == 3:
+            integ = integers[0]
+        # integ = re.findall(r'\d+', os.path.basename(tif_file).split('_')[-1 * position])[0]
+        # print ('file number', integ)
         return integ
     except Exception as ex:
         pass
@@ -1297,11 +1311,10 @@ def get_fligt_subfolders(proc_dir):
     sub_dirs = glob(flight_path+'/*/')
     folders=  []
     for sub in sub_dirs:
-        if '00' not in sub:
-            sub = os.path.dirname(proc_dir)
-            folders.append(os.path.basename(sub.rstrip('/')))
-            break
-        folders.append(os.path.basename(sub.rstrip('/')))
+        sub_d = os.path.basename(sub.rstrip('/'))
+        if '00' not in sub_d:
+            continue
+        folders.append(sub_d)
     folders.sort()
 
     # print (folders)
@@ -1365,7 +1378,7 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
                         else:
                             output_tifs[band_id] = txt_tiffs
 
-
+    # print('Debug1', len(output_tifs['1']), proc_dir, )
     if len(output_tifs['1'])> 0:
         return output_tifs
         # break # If order exists, don't consider other bands
@@ -1375,12 +1388,16 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
     # if os.path.isdir(proc_dir):
     hyperspectral_band = False
     tif_files = sorted(glob(proc_dir + '/*.tif'), key=last_14chars)
+    # print ('Debug2', tif_files)
     # print (proc_dir + '/*.tif')
     # print ("Tif files--- ", tif_files)
     if len(tif_files) == 0:
         tif_files = sorted(glob(proc_dir + '/*_rf'), key=last_14chars) #hyperspectral
+        print (proc_dir + '/*_rf', tif_files)
         if len(tif_files) > 0:
             hyperspectral_band = True
+        else:
+            return None
 
     # first_file_number = get_first_file_number(tif_files)
 
@@ -1389,27 +1406,29 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
     sub_folders = get_fligt_subfolders(proc_dir)
     first_sub_folder = sub_folders[0]
     last_sub_folder = sub_folders[-1]
+    # print('debug 5',  last_file_number, first_sub_folder, last_sub_folder, )
     # print (first_sub_folder, last_sub_folder)
     # print ('TTTT', tif_files)
+    # print ('Debug3', last_file_number, sub_folders, hyperspectral_band)
     for i, tif_file in enumerate(tif_files):
         if not hyperspectral_band:
             # ignore the last 10 files are they are landing files
             band_number = str(get_file_number(tif_file, 2))
-            # print (1,band_number)
+            # print (1,band_number, 'band_num', tif_file)
             if band_number is None:
                 continue
 
             if band_number not in output_tifs.keys():
                 continue
-            # print(2, band_number)
+            # print(2, band_number, output_tifs.keys())
             if band_number in exclude:
 
                 if band_number in output_tifs.keys():
                     del output_tifs[band_number]
                 continue
 
-            file_number = get_file_number(tif_file, 3, )
-            # print(3, file_number)
+            file_number = get_file_number(tif_file, 3)
+            # print('debug 5', file_number, last_file_number, first_sub_folder, last_sub_folder)
             if file_number is None:
                 continue
             if last_file_number is None:
@@ -1427,7 +1446,6 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
         else:
             band_number = '1'
             order_text = os.path.join(processing_path, '{}.txt'.format(band_number))
-
 
             if os.path.isfile(order_text):
                 if params.overwrite_order:
@@ -1447,7 +1465,7 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
     #     print ('passing')
     #
     #     return None
-
+    # print ('orderrrr', output_tifs)
     file_order = order_list_of_files(output_tifs, params=params)
     # print file_order
     # file_orders.append(file_order)
@@ -1975,6 +1993,7 @@ def group_mosaic_files(tiffs, output_path, name, band_id, group_mosaic=False, pa
     if group_mosaic: #flight
         i = 0
         for gr_id, tiff_ls in tiffs.items():
+
             moz_path = mosaic_files(
                 tiff_ls, output_path, name + '_' + str(gr_id),
                 band_id, params=params
@@ -2058,6 +2077,7 @@ def save_ungrouped_orders(path, sub_dirs=None, output_name=None, params=None):
         # print('Started ordering flight data')
         file_order = order_path(path, sub_dirs=sub_dirs, params=params)
         # print (file_order)
+    print (path, sub_dirs, output_name)
     if sub_dirs is None and output_name is None: # hyperspectral and no sub-folder
         print ('Started ordering hyperspectral data')
         file_order = order_path(path, params=params)
@@ -2205,7 +2225,7 @@ def mosaic_by_flight(params):
     :rtype:
     """
     for curr_path, curr_sub_dirs, files in os.walk(params.data_folder):
-        print ("Curr dirs", curr_path)
+        # print ("Curr dirs", curr_path)
         sub_dirs = params.flight_folders.split(',')
         #TODO pick folders that are the lowest in the tree as sub-folder
 
@@ -2214,7 +2234,7 @@ def mosaic_by_flight(params):
             intersect_dirs = list(set(curr_sub_dirs).intersection(sub_dirs))
             # print ('intersect ', intersect_dirs)
             if len(intersect_dirs) > 0:
-                # print('Started ordering {}'.format(curr_path))
+                print('Started ordering for flight {}'.format(curr_path))
                 params.progress.emit('Started ordering {}'.format(curr_path))
                 result = save_ungrouped_orders(
                     curr_path, sub_dirs=intersect_dirs, params=params
@@ -2223,6 +2243,7 @@ def mosaic_by_flight(params):
                     params.progress.emit('Finished ordering {}'.format(curr_path))
 
         else: # hyerspectral
+            print('Started ordering for flight hyper {}'.format(curr_path))
             params.progress.emit('Started ordering {}'.format(curr_path))
             result = save_ungrouped_orders(
                 curr_path, sub_dirs=None, params=params
@@ -2411,22 +2432,26 @@ def convert_tiffs_to_sdat(tiffs, params=None):
         if STOP_RUN:
             break
         raster = gdal.Open(tif_path)
-        if raster is None:
-            print('Bad raster ', tif_path)
-
-            return None
-
-        band = raster.GetRasterBand(1)
-        if band.GetNoDataValue() is None:
+        if tif_path.endswith('_rf'):
             nodata = 0
         else:
-            nodata = band.GetNoDataValue()
+            if raster is None:
+                print('Bad raster ', tif_path)
+                return None
+
+            band = raster.GetRasterBand(1)
+            if band.GetNoDataValue() is None:
+                nodata = 0
+            else:
+                nodata = band.GetNoDataValue()
 
         # print('NODATA VALUE CONV', band.GetNoDataValue(), nodata)
 
         # print check_output(['python', 'check_integrity.py', tif_path])
-        saga_path = tif_path.replace('.tif', '_.sdat')
-
+        if tif_path.endswith('.tif'):
+            saga_path = tif_path.replace('.tif', '_.sdat')
+        else:
+            saga_path = '{}_.sdat'.format(tif_path)
         # if os.path.isfile(saga_path):
         #     tiffs2.append(tif_path.replace('.tif', '.sdat'))
         #     result = 1
@@ -2448,6 +2473,7 @@ def convert_tiffs_to_sdat(tiffs, params=None):
             cmd = 'saga_cmd io_gdal 1 -GRIDS "{}" -FILE "{}" -FORMAT 43'.format(
                 tif_path, saga_path
             )
+            print (cmd)
             result = call(cmd, shell=True)
 
         #     print ('2', 'creating new ', cmd)
@@ -2460,6 +2486,7 @@ def convert_tiffs_to_sdat(tiffs, params=None):
             cmd2 = 'gdal_translate -a_srs EPSG:32616 -of SAGA "{}" "{}" -a_nodata {}'.format(
                 saga_path, final_saga_path, nodata
             )
+            print (cmd2)
             call(cmd2, shell=True)
 
             if result == 0:

@@ -966,15 +966,15 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
 
     # for curr_path, curr_sub_dirs, files in os.walk(processing_path):
     tif_files = sorted(glob(processing_path + '*/{}*.tif'.format(output_name.replace('-', '_'))), key=last_14chars)
-    print('GLOB', processing_path + '*/{}*.tif'.format(output_name)), tif_files
+    # print('GLOB', processing_path + '*/{}*.tif'.format(output_name)), tif_files
     # print 'Matching Tiff: ', tif_files
 
     for tif_file in tif_files:
         band_number = str(get_file_number(tif_file, 2))
-        print ('Band ', band_number, tif_file)
+        # print ('Band ', band_number, tif_file)
         if band_number is None:
             continue
-        print (output_tifs)
+        # print (output_tifs)
         if band_number not in output_tifs.keys():
             continue
 
@@ -988,9 +988,9 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
                 break
 
         output_tifs[band_number].append(tif_file)
-    print ("Ordering: ", output_tifs)
+    # print ("Ordering: ", output_tifs)
     file_order = order_list_of_files(output_tifs, params=params)
-    print ('File_order: ', file_order)
+    # print ('File_order: ', file_order)
     # file_orders.append(file_order)
 
     # print file_orders

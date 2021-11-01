@@ -65,8 +65,7 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         self.process = ProcessMosaic(self)
         self.init_gui()
         self.hidden = False
-        self._valid_gpx_folder_path = None
-        self._invalid_gpx_folder_path = None
+
         self._help_anchor = ''
         self._help_text = ''
 
@@ -108,6 +107,7 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
 
         self.date_chk.stateChanged.connect(self.on_date_changed)
         self.dynamic_help_btn.clicked.connect(self.on_dynamic_help)
+        self.clean_up_btn.clicked.connect(self.on_clean_up)
         self.dynamic_help_box.loadFinished.connect(self.on_help_loaded)
 
         self.sunglint_preview_btn.clicked.connect(
@@ -331,6 +331,39 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         else:
             self.show_dynamic_help()
 
+    def on_clean_up(self):
+        """
+        Cleans up intermediate GeoTIFF and saga files.
+        :return:
+        :rtype:
+        """
+        log_name = QApplication.translate(
+            'Mosaicker',
+            'Log'
+        )
+        self.tab_widget.insertTab(3, self.log_tab, log_name)
+
+        if self._data_folder_path is None:
+            self.progress_text_edit.append('No data folder is specified to clean up.')
+            return
+        if len(self._data_folder_path) < 2:
+            self.progress_text_edit.append('No data folder is specified to clean up.')
+            return
+
+        self.progress_text_edit.append('Started cleaning up')
+        delete_files = []
+        for dir_path, sub_dirs, files in os.walk(self._data_folder_path):
+            for a_file in files:
+                file_p = os.path.join(dir_path, a_file)
+                if a_file.endswith(('.sdat', '.sgrd', '.sdat.aux.xml', '.mgrd')):
+
+                    delete_files.append(file_p)
+              
+        self.progress_text_edit.append('Found {} files to delete'.format(len(delete_files)))
+        for f in delete_files:
+            os.remove(f)
+        self.progress_text_edit.append('Removed all the files!')
+
     def rename_buttonbox(self):
         """
         Rename the Ok and Cancel buttons to Import and Exit.
@@ -348,7 +381,7 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
 
     def on_update_progress(self, text):
         """
-        A slot raised used to update the progress by emitting progress message.
+        A slot raised to update the progress by emitting progress message.
         :param text: The progress message.
         :type text: String
         """
