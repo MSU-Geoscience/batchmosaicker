@@ -1036,7 +1036,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     # else:
     #     nodata = band.GetNoDataValue()
     #
-    # print ('NODATA VALUE', band.GetNoDataValue(), nodata)
+
     if params is not None:
         keep_percent = 100.0 - params.sunglint_percent
     else:
