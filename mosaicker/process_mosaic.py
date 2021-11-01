@@ -1042,7 +1042,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     else:
         keep_percent = 95.0
 
-    # print (keep_percent, params.sunglint_percent)
+
     glint_min_value = np.percentile(band.ReadAsArray(), keep_percent)
     final_gl_tif = glint_tif.replace('_gl', '_fi_gl')
     # print ('Glint_min_value ', glint_min_value)  # , glint_min_value0
