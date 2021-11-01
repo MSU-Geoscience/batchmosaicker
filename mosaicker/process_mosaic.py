@@ -976,6 +976,8 @@ def clean_temp_files(temp_files):
     :rtype:
     """
     for temp_file in temp_files:
+        if temp_file is None:
+            continue
         if temp_file.endswith('.shp'):
             if os.path.isfile(temp_file):
                 SHP_DRIVER.DeleteDataSource(temp_file)
