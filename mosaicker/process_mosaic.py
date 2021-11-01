@@ -850,7 +850,6 @@ def order_files2(input_tif, next_tif, params=None):
     else:
         nodata = band.GetNoDataValue()
 
-    # print('NODATA VALUE', band.GetNoDataValue(), nodata)
     curr_glint_tif = process_for_glint(
         '>', input_tif, nodata, 'gl', params=params
     )
@@ -1030,7 +1029,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     if raster is None:
         return None
     band = raster.GetRasterBand(1)
-    # print('Band ! ', band)
+
     # if band.GetNoDataValue() is None:
     #     nodata = 0
     # else:
