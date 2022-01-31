@@ -246,14 +246,14 @@ class ProcessMosaic(QObject):
             param.progress.emit("Mosaicking by flight finished!")
 
             # print(11, "Mosaicking by flight ended!")
-        # print ('flight_complete',param.date, flight_complete, STOP_RUN)
+        print ('flight_complete',param.date, flight_complete, STOP_RUN)
         if param.date and flight_complete and not STOP_RUN:
             # print(2, "Mosaicking by date started!")
             param.progress.emit("Mosaicking by date started!")
             date_complete = mosaic_by_date(param)
             param.progress.emit("Mosaicking by date finished!")
             # print(22, "Mosaicking by date ended!")
-        # print('date_complete',param.mission, date_complete, STOP_RUN)
+        print('date_complete',param.mission, date_complete, STOP_RUN)
         if param.mission and date_complete and not STOP_RUN:
             # print(3, "Mosaicking by mission started!")
             param.progress.emit("Mosaicking by mission started!")
@@ -1256,6 +1256,8 @@ def get_file_number(tif_file, position):
         file_name = os.path.basename(tif_file).split('.')[0]
         integers = [int(s) for s in file_name.split('_') if s.isdigit()]
         # print (os.path.basename(tif_file).split('_'), integers)
+        if position == 1:
+            integ = integers[0]
         if position == 2:
             integ = integers[1]
         if position == 3:
@@ -1481,7 +1483,7 @@ def order_path_date(processing_path, exclude=[],  limit=None, params=None):
     Orders files in a path according to their sun glint location.
     :param processing_path: The path containing the tif files.
     :type processing_path: String
-    :return: Dictionary of list of tif files categorized by band number
+    :return: Dictionary of list of  tif files categorized by band number
     and ordered to hide sun glint
     :rtype: Dictionary
     """
@@ -1611,6 +1613,7 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
                         else:
                             output_tifs[band_id] = txt_tiffs
 
+    # print (output_tifs)
 
     if len(output_tifs['1']) > 0:
         # print ("From ordered text ", output_tifs)
@@ -1622,8 +1625,8 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
     # print ('Matching Tiff for  ', tif_files)
 
     for tif_file in tif_files:
-        band_number = str(get_file_number(tif_file, 2))
-
+        band_number = str(get_file_number(tif_file, 1))
+        print (band_number)
         # print('Band ', band_number, tif_file)
         if band_number is None:
             continue
@@ -2386,7 +2389,7 @@ def mosaic_by_mission(params):
 
         # print (is_date(folder, 7), folder, curr_path)
         if is_date(folder, 7):
-            # print 'OUTPUT ', sub_dir
+            print ('OUTPUT ', 'saving')
             save_ungrouped_orders(
                 curr_path, output_name=folder, params=params
             )
