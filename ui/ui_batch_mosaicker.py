@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 
-# Form implementation generated from reading ui file 'ui_batch_mosaicker.ui'
+# Form implementation generated from reading ui file 'ui/ui_batch_mosaicker.ui'
 #
-# Created by: PyQt5 UI code generator 5.9.2
+# Created by: PyQt5 UI code generator 5.14.1
 #
 # WARNING! All changes made in this file will be lost!
 
+
 from PyQt5 import QtCore, QtGui, QtWidgets
+
 
 class Ui_BatchMosaickerDialog(object):
     def setupUi(self, BatchMosaickerDialog):
@@ -29,7 +31,7 @@ class Ui_BatchMosaickerDialog(object):
         self.gridLayout.setObjectName("gridLayout")
         self.sunglint_percent_dsb = QtWidgets.QDoubleSpinBox(self.input_output_tab)
         self.sunglint_percent_dsb.setDecimals(6)
-        self.sunglint_percent_dsb.setMaximum(1e+11)
+        self.sunglint_percent_dsb.setMaximum(99999999999.99)
         self.sunglint_percent_dsb.setObjectName("sunglint_percent_dsb")
         self.gridLayout.addWidget(self.sunglint_percent_dsb, 5, 1, 1, 2)
         self.data_folder_line = QtWidgets.QLineEdit(self.input_output_tab)
@@ -90,6 +92,15 @@ class Ui_BatchMosaickerDialog(object):
         self.overwrite_order_chk.setText("")
         self.overwrite_order_chk.setObjectName("overwrite_order_chk")
         self.gridLayout.addWidget(self.overwrite_order_chk, 7, 1, 1, 1)
+        self.label_output_folder = QtWidgets.QLabel(self.input_output_tab)
+        self.label_output_folder.setObjectName("label_output_folder")
+        self.gridLayout.addWidget(self.label_output_folder, 8, 0, 1, 1)
+        self.output_folder_line = QtWidgets.QLineEdit(self.input_output_tab)
+        self.output_folder_line.setObjectName("output_folder_line")
+        self.gridLayout.addWidget(self.output_folder_line, 8, 1, 1, 2)
+        self.output_folder_btn = QtWidgets.QPushButton(self.input_output_tab)
+        self.output_folder_btn.setObjectName("output_folder_btn")
+        self.gridLayout.addWidget(self.output_folder_btn, 8, 3, 1, 1)
         self.verticalLayout_2.addLayout(self.gridLayout)
         spacerItem = QtWidgets.QSpacerItem(20, 40, QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Expanding)
         self.verticalLayout_2.addItem(spacerItem)
@@ -117,7 +128,7 @@ class Ui_BatchMosaickerDialog(object):
         self.gridLayout_2.addItem(spacerItem1, 9, 2, 1, 1)
         self.blend_dist_dsb = QtWidgets.QDoubleSpinBox(self.validation_tab)
         self.blend_dist_dsb.setDecimals(6)
-        self.blend_dist_dsb.setMaximum(1e+11)
+        self.blend_dist_dsb.setMaximum(99999999999.99)
         self.blend_dist_dsb.setObjectName("blend_dist_dsb")
         self.gridLayout_2.addWidget(self.blend_dist_dsb, 6, 1, 1, 3)
         self.cell_size_from_input_chk = QtWidgets.QCheckBox(self.validation_tab)
@@ -143,7 +154,7 @@ class Ui_BatchMosaickerDialog(object):
         self.gridLayout_2.addWidget(self.label_5, 6, 0, 1, 1)
         self.cell_size_dsb = QtWidgets.QDoubleSpinBox(self.validation_tab)
         self.cell_size_dsb.setDecimals(6)
-        self.cell_size_dsb.setMaximum(1e+11)
+        self.cell_size_dsb.setMaximum(99999999999.99)
         self.cell_size_dsb.setObjectName("cell_size_dsb")
         self.gridLayout_2.addWidget(self.cell_size_dsb, 7, 1, 1, 1)
         self.verticalLayout_3.addLayout(self.gridLayout_2)
@@ -229,6 +240,8 @@ class Ui_BatchMosaickerDialog(object):
         self.date_chk.setText(_translate("BatchMosaickerDialog", "Date"))
         self.label_3.setText(_translate("BatchMosaickerDialog", "Overwrite files"))
         self.label_6.setText(_translate("BatchMosaickerDialog", "Overwrite order files"))
+        self.label_output_folder.setText(_translate("BatchMosaickerDialog", "Output folder"))
+        self.output_folder_btn.setText(_translate("BatchMosaickerDialog", "Browse..."))
         self.tab_widget.setTabText(self.tab_widget.indexOf(self.input_output_tab), _translate("BatchMosaickerDialog", "Basic"))
         self.label_7.setText(_translate("BatchMosaickerDialog", "Cell size"))
         self.label_9.setText(_translate("BatchMosaickerDialog", "Resampling method"))
@@ -258,5 +271,4 @@ class Ui_BatchMosaickerDialog(object):
         self.tab_widget.setTabText(self.tab_widget.indexOf(self.tab), _translate("BatchMosaickerDialog", "About"))
         self.preview_mosaic_btn.setText(_translate("BatchMosaickerDialog", "Preview"))
         self.clean_up_btn.setText(_translate("BatchMosaickerDialog", "Clean Up"))
-
 from PyQt5 import QtWebKitWidgets

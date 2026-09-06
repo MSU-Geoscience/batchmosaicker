@@ -249,13 +249,13 @@ def process_raster_path(path):
         # print (gcp_path)
 
         original_path = gcp_path
-        # if gcp_path.endswith('gcp'):
-        #     clip_output_path = gcp_path.replace('gcp', 'clip')
-        #     proj_output_path = gcp_path.replace('gcp', 'proj')
-        #
-        #     process_raster(
-        #         gcp_path, proj_output_path, clip_output_path, overwrite=True
-        #     )
+        if gcp_path.endswith('gcp'):
+            clip_output_path = gcp_path.replace('gcp', 'clip')
+            proj_output_path = gcp_path.replace('gcp', 'proj')
+
+            process_raster(
+                gcp_path, proj_output_path, clip_output_path, overwrite=True
+            )
         if gcp_path.endswith('gcp'):
             continue
 
@@ -325,6 +325,31 @@ def process_clip(path):
 # process_clip('/media/geodev/Data2/test_data2/2018-06')
 
 # remove_black_frame('/media/geodev/Data2/test_data2/2018-06/2018-06-20/Flight1/000/proj/IMG_0100_5_gcp.tif', '/home/geodev/Desktop', True)
+def organize_flight_tif(path):
+    """
+    Process raster by projecting it and removing black frame it.
+    :param path: The path containing folders and sub folders of raster files.
+    :type path: String
+    :return:
+    :rtype:
+    """
+    for dir_path, sub_dirs, files in os.walk(path):
+
+        if os.path.basename(dir_path) == 'clip':
+            continue
+        gcp_files = glob(dir_path + '/*_v6.tif') #'/*_gcp.tif'
+        if len(gcp_files) > 0:
+            flight_folder = os.path.join(dir_path, 'clip')
+            if not os.path.isdir(flight_folder):
+                os.mkdir(flight_folder)
+            for tif in files:
+                source_file_path = os.path.join(dir_path, tif)
+                if tif.endswith('_gcp.tif'): #_gcp.tif
+                    destination_tif_path = os.path.join(flight_folder, tif)
+                    os.rename(source_file_path, destination_tif_path)
+                else:
+                    os.remove(source_file_path)
 
 
-process_raster_path('/media/geodev/Data2/Micasense2')
+# process_raster_path('/media/geodev/Data3/2018-05')
+organize_flight_tif('/media/geodev/Data3/MBRACE_Micasense_Mosaic/2021-07')

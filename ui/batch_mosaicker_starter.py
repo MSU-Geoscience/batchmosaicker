@@ -97,6 +97,9 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         self.data_folder_btn.clicked.connect(
             lambda: self.file_dialog(self.data_folder_line)
         )
+        self.output_folder_btn.clicked.connect(
+            lambda: self.file_dialog(self.output_folder_line)
+        )
         self.data_folder_line.textChanged.connect(self.validate_folder_path)
         self.mission_chk.stateChanged.connect(self.on_mission_changed)
 
@@ -523,6 +526,7 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         Sets the input values to the ParamStore properties.
         """
         self.params.data_folder = self.data_folder_line.text()
+        self.params.output_folder = self.output_folder_line.text()
         self.params.mission = self.mission_chk.isChecked()
         self.params.date = self.date_chk.isChecked()
         self.params.flight = self.flight_chk.isChecked()

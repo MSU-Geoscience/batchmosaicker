@@ -32,18 +32,93 @@ from subprocess import call, check_output, Popen, PIPE
 from dateutil.parser import parse
 from shutil import copy2
 from itertools import groupby
-import gdal
+from osgeo import gdal, gdal_array, ogr, osr
 import numpy as np
-
-from osgeo import gdal_array, ogr
 import os
 from ..uas.pixel_calculator import align_rasters
+from ..uas.uas_utils import order_hyperspectral_folder, mosaic_files as mosaic_files_hyper
+from ..uas.mosaic_logger import get_logger
+
+logger = get_logger()
 
 SOURCE_NODATA = '0'
 DESTINATION_NODATA = '0'
 STOP_RUN = False
 
 SHP_DRIVER = ogr.GetDriverByName("ESRI Shapefile")
+
+
+def _safe_remove(path):
+    if path and os.path.isfile(path):
+        os.remove(path)
+
+
+def _build_ordered_vrt(vrt_path, tif_paths, nodata, params=None):
+    logger.debug(f"[_build_ordered_vrt] Building VRT: {vrt_path} from {len(tif_paths)} files")
+    if os.path.isfile(vrt_path):
+        os.remove(vrt_path)
+
+    x_res = None
+    y_res = None
+    if params is not None and not params.cell_size_from_input and params.cell_size:
+        x_res = float(params.cell_size)
+        y_res = float(params.cell_size)
+
+    vrt_options = gdal.BuildVRTOptions(
+        srcNodata=nodata,
+        VRTNodata=nodata,
+        resolution='user' if x_res and y_res else 'average',
+        xRes=x_res,
+        yRes=y_res,
+        separate=False
+    )
+    logger.debug(f"[_build_ordered_vrt] Calling gdal.BuildVRT with nodata={nodata}")
+    vrt_ds = gdal.BuildVRT(vrt_path, tif_paths, options=vrt_options)
+    if vrt_ds is None:
+        logger.error(f"[_build_ordered_vrt] gdal.BuildVRT returned None for {vrt_path}")
+        return None
+    vrt_ds.FlushCache()
+    vrt_ds = None
+    logger.info(f"[_build_ordered_vrt] Successfully created VRT: {vrt_path}")
+    return vrt_path
+
+
+def _materialize_vrt_to_tif(vrt_path, output_tif, nodata, params=None):
+    logger.debug(f"[_materialize_vrt_to_tif] Converting VRT to TIF: {output_tif}")
+    if os.path.isfile(output_tif):
+        os.remove(output_tif)
+
+    resampling_map = {
+        '0': gdal.GRA_NearestNeighbour,
+        '1': gdal.GRA_Bilinear,
+        '2': gdal.GRA_Cubic,
+        '3': gdal.GRA_CubicSpline
+    }
+
+    resampling = gdal.GRA_NearestNeighbour
+    if params is not None:
+        resampling = resampling_map.get(str(params.resampling_method), gdal.GRA_NearestNeighbour)
+
+    creation_options = ['TILED=YES', 'COMPRESS=DEFLATE', 'BIGTIFF=IF_SAFER']
+    warp_options = gdal.WarpOptions(
+        format='GTiff',
+        srcNodata=nodata,
+        dstNodata=nodata,
+        resampleAlg=resampling,
+        multithread=True,
+        creationOptions=creation_options
+    )
+
+    logger.debug(f"[_materialize_vrt_to_tif] Calling gdal.Warp from {vrt_path}")
+    ds = gdal.Warp(output_tif, vrt_path, options=warp_options)
+    if ds is None:
+        logger.error(f"[_materialize_vrt_to_tif] gdal.Warp returned None for {output_tif}")
+        return None
+    ds.FlushCache()
+    ds = None
+    logger.info(f"[_materialize_vrt_to_tif] Successfully created TIF: {output_tif}")
+    return output_tif
+
 
 VALID_GPX_FILES = []
 INVALID_GPX_FILES = []
@@ -82,6 +157,7 @@ class ParamStore(QObject):
         self.widget = widget
 
         self.data_folder = None
+        self.output_folder = None
         self.mission = None
         self.date = None
         self.flight = None
@@ -246,14 +322,14 @@ class ProcessMosaic(QObject):
             param.progress.emit("Mosaicking by flight finished!")
 
             # print(11, "Mosaicking by flight ended!")
-        print ('flight_complete',param.date, flight_complete, STOP_RUN)
+        logger.info(f'[process_mosaic] flight_complete={flight_complete}, date={param.date}, STOP_RUN={STOP_RUN}')
         if param.date and flight_complete and not STOP_RUN:
             # print(2, "Mosaicking by date started!")
             param.progress.emit("Mosaicking by date started!")
             date_complete = mosaic_by_date(param)
             param.progress.emit("Mosaicking by date finished!")
             # print(22, "Mosaicking by date ended!")
-        print('date_complete',param.mission, date_complete, STOP_RUN)
+        logger.info(f'[process_mosaic] date_complete={date_complete}, mission={param.mission}, STOP_RUN={STOP_RUN}')
         if param.mission and date_complete and not STOP_RUN:
             # print(3, "Mosaicking by mission started!")
             param.progress.emit("Mosaicking by mission started!")
@@ -522,47 +598,38 @@ def get_intersecting_geom_area(shp1, shp2):
      Area is in unit of the projection.
     :rtype: Tuple
     """
-    in_file2 = SHP_DRIVER.Open(shp2, 1)
+    in_file1 = SHP_DRIVER.Open(shp1, 0)
+    in_file2 = SHP_DRIVER.Open(shp2, 0)
+    if in_file1 is None or in_file2 is None:
+        return None, None
+
     try:
-        in_layer2 = in_file2.GetLayer()
-        in_feature2 = in_layer2.GetNextFeature()
-        geom2 = in_feature2.GetGeometryRef()
+        layer1 = in_file1.GetLayer()
+        layer2 = in_file2.GetLayer()
+        feat1 = layer1.GetNextFeature()
+        feat2 = layer2.GetNextFeature()
+        if feat1 is None or feat2 is None:
+            return None, None
+
+        geom1 = feat1.GetGeometryRef()
+        geom2 = feat2.GetGeometryRef()
+        if geom1 is None or geom2 is None:
+            return None, None
+
         area2 = geom2.GetArea()
+        inter = geom1.Intersection(geom2)
+        if inter is None or inter.IsEmpty():
+            return 0, 1
 
-    except Exception as ex:
-        # print('No glint found', ex)
-        SHP_DRIVER.DeleteDataSource(shp2)
+        intersect_area = inter.GetArea()
+        unintersect_area = max(area2 - intersect_area, 0)
+        return unintersect_area, intersect_area
+    except Exception:
         return None, None
+    finally:
+        in_file1 = None
+        in_file2 = None
 
-    shp3 = shp2.replace('.shp', '_inter.shp')
-    cmd = 'saga_cmd shapes_polygons "Intersect" -A "{}" -B "{}" ' \
-          '-SPLIT false -RESULT "{}"'.format(
-        shp1, shp2, shp3
-    )
-    call(cmd, shell=True)
-
-    in_file3 = SHP_DRIVER.Open(shp3, 1)
-    if in_file3 is None:
-        return None, None
-    in_layer3 = in_file3.GetLayer()
-
-    in_feature3 = in_layer3.GetNextFeature()
-
-    if in_feature3 is None:
-        # It means the entire sun glint does
-        # not fall over the next image. Thus,
-        # set unintersect area to 0, and
-        # Intersect area to be 1.
-        # print('No intersection found')
-        return 0, 1
-    geom3 = in_feature3.GetGeometryRef()
-    intersect_area = geom3.GetArea()
-    # un-itersecting area  of the sun-glint
-    unintersect_area = area2 - intersect_area
-    os.remove(shp3.replace('.shp', '.mshp'))
-
-    SHP_DRIVER.DeleteDataSource(shp3)
-    return unintersect_area, intersect_area
 
 
 def flatten_raster(input_raster, min_value, new_value, nodata):
@@ -945,25 +1012,20 @@ def order_files2(input_tif, next_tif, params=None):
 
 def delete_saga_files(sdat_path):
     """
-    Deletes list of temporary files.
-    :param temp_files: List of temporary files.
-    :type temp_files: List
-    :return:
-    :rtype:
+    Deletes known SAGA sidecar files if they exist.
+    Safe to call on GeoTIFF paths as a no-op.
     """
-    # print (sdat_path[:-3]+'*')
-    saga_files = glob(sdat_path[:-3] + '*.sdat')
-    # print ('Saga to delete: ', saga_files)
-    for saga_file in saga_files:
-        os.remove(saga_file)
+    if not sdat_path:
+        return
 
-    # Delete project file
-    proj_path = sdat_path.replace('.sdat', '.prj')
-    if os.path.isfile(proj_path):
-        os.remove(proj_path)
-    mgrd_path = sdat_path.replace('.sdat', '.mgrd')
-    if os.path.isfile(mgrd_path):
-        os.remove(mgrd_path)
+    base, ext = os.path.splitext(sdat_path)
+    if ext.lower() == '.sdat':
+        for suffix in ['.sdat', '.sgrd', '.prj', '.mgrd', '.sg-info']:
+            _safe_remove(base + suffix)
+
+        for extra in glob(base + '.*'):
+            if extra.endswith(('.aux.xml', '.xml')):
+                _safe_remove(extra)
 
 
 def clean_temp_files(temp_files):
@@ -976,6 +1038,9 @@ def clean_temp_files(temp_files):
     """
     for temp_file in temp_files:
         if temp_file is None:
+            continue
+        if not os.path.splitext(temp_file)[1]:
+            logger.warning(f"[clean_temp_files] Refusing to delete extensionless file: {temp_file}")
             continue
         if temp_file.endswith('.shp'):
             if os.path.isfile(temp_file):
@@ -1000,6 +1065,16 @@ def sun_glint_correction(img, nodata=-9999):
     call(cmd, shell=True)
 
 
+def _glint_temp_path(img, operation='gl'):
+    suffix = '_gl.tif' if operation == 'gl' else '_non_gl.tif'
+    root, ext = os.path.splitext(img)
+    if ext.lower() in ['.tif', '.tiff']:
+        return root + suffix
+    if img.endswith('_rf'):
+        return img[:-3] + suffix
+    return img + suffix
+
+
 def process_for_glint(operator, img, nodata, operation='gl', params=None):
     """
     Get the glint area or non-glint area of a tif file and output it as tif file.
@@ -1015,14 +1090,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     :rtype: String
     """
     # print "proce for glint"
-    if img.endswith('.tif'):
-        ext = '.tif'
-    else:
-        ext = '_rf'
-    if operation == 'gl':
-        glint_tif = img.replace(ext, '_gl.tif')
-    else:
-        glint_tif = img.replace(ext, '_non_gl.tif')
+    glint_tif = _glint_temp_path(img, operation)
 
     raster = gdal.Open(img)
     # print ('Raster ! ', raster)
@@ -1100,6 +1168,138 @@ def prepare_files_from_layer():
     return output_tifs
 
 
+def get_output_path(input_path, params, is_hyperspectral=False):
+    """
+    Calculate output path by mirroring the input directory structure.
+    Creates the directory if it doesn't exist.
+    
+    For MicaSense: mirrors mission/date/flight structure
+    For Hyperspectral: mirrors mission/date structure (no flight subfolder)
+    
+    :param input_path: Current processing folder path
+    :param params: ParamStore object with data_folder and output_folder
+    :param is_hyperspectral: Whether this is hyperspectral data
+    :return: Output path where files should be saved
+    """
+    if not params.output_folder or params.output_folder == '':
+        # No output folder specified, use input folder
+        return input_path
+    
+    # Calculate relative path from data folder to current path
+    try:
+        rel_path = os.path.relpath(input_path, params.data_folder)
+    except ValueError:
+        # Paths are on different drives (Windows) - use input_path
+        logger.warning(f'[get_output_path] Cannot calculate relative path between {params.data_folder} and {input_path}')
+        return input_path
+    
+    # For hyperspectral, don't include the flight folder level in output
+    if is_hyperspectral and rel_path != '.':
+        # Check if path has flight folder pattern (e.g., 100147_Flight1_*)
+        path_parts = rel_path.split(os.sep)
+        filtered_parts = []
+        for part in path_parts:
+            # Skip flight folder level for hyperspectral
+            # Match patterns like: 100083_WMS63_Flight10_9_2019_07_30_17_26_50 or 100147_Flight1_2018_03_13_15_50_56
+            if re.match(r'^\d+_.*Flight\d+.*_\d{4}_\d{2}_\d{2}', part):
+                continue
+            filtered_parts.append(part)
+        rel_path = os.path.join(*filtered_parts) if filtered_parts else '.'
+    
+    # Create output path
+    output_path = os.path.join(params.output_folder, rel_path) if rel_path != '.' else params.output_folder
+    
+    # Create directory if it doesn't exist
+    os.makedirs(output_path, exist_ok=True)
+    
+    logger.info(f'[get_output_path] Input: {input_path} -> Output: {output_path}')
+    return output_path
+
+
+def create_root_mission_mosaic(curr_path, params):
+    month_name = os.path.basename(curr_path.rstrip('/').rstrip('\\'))
+    month_output_dir = get_output_path(curr_path, params, is_hyperspectral=False)
+    if params.output_folder and params.output_folder != '':
+        root_output_dir = params.output_folder
+    else:
+        root_output_dir = os.path.dirname(month_output_dir.rstrip('/').rstrip('\\'))
+    os.makedirs(root_output_dir, exist_ok=True)
+    root_output_tif = os.path.join(root_output_dir, '{}.tif'.format(month_name))
+
+    if os.path.isfile(root_output_tif) and not params.overwrite:
+        logger.info(f'[create_root_mission_mosaic] Root mission mosaic already exists, skipping: {root_output_tif}')
+        return root_output_tif
+
+    # Recursively find all TIFFs in subdirectories (flight folders)
+    candidate_tifs = sorted(glob(os.path.join(month_output_dir, '**', '*_v6.tif'), recursive=True))
+    if len(candidate_tifs) == 0:
+        candidate_tifs = sorted(glob(os.path.join(month_output_dir, '**', '*.tif'), recursive=True))
+    candidate_tifs = [p for p in candidate_tifs if os.path.abspath(p) != os.path.abspath(root_output_tif)]
+
+    if len(candidate_tifs) == 0:
+        logger.warning(f'[create_root_mission_mosaic] No TIFF mosaics found in {month_output_dir} for {month_name}')
+        return None
+
+    if os.path.isfile(root_output_tif) and params.overwrite:
+        os.remove(root_output_tif)
+
+    if len(candidate_tifs) == 1:
+        shutil.copyfile(candidate_tifs[0], root_output_tif)
+        logger.info(f'[create_root_mission_mosaic] Copied single mission TIFF to root output: {root_output_tif}')
+        return root_output_tif
+
+    warp_options = gdal.WarpOptions(
+        format='GTiff',
+        srcNodata=-99999,
+        dstNodata=-99999,
+        creationOptions=['TILED=YES', 'COMPRESS=DEFLATE', 'BIGTIFF=IF_SAFER'],
+        multithread=True,
+    )
+    result = gdal.Warp(root_output_tif, candidate_tifs, options=warp_options)
+    if result is None:
+        logger.error(f'[create_root_mission_mosaic] Failed to create root mission mosaic: {root_output_tif}')
+        return None
+    result = None
+    logger.info(f'[create_root_mission_mosaic] Created root mission mosaic: {root_output_tif}')
+    return root_output_tif
+
+
+def cleanup_intermediate_files(flight_path):
+    """
+    Remove VRT and aligned intermediate files from flight folder after mosaicking.
+    :param flight_path: Path to the flight folder
+    """
+    if not os.path.isdir(flight_path):
+        return
+    
+    removed_count = 0
+    
+    # Remove VRT files
+    vrt_files = glob(os.path.join(flight_path, '*.vrt'))
+    for vrt_file in vrt_files:
+        try:
+            os.remove(vrt_file)
+            removed_count += 1
+            logger.debug(f'[cleanup_intermediate_files] Removed VRT: {vrt_file}')
+        except Exception as e:
+            logger.warning(f'[cleanup_intermediate_files] Failed to remove {vrt_file}: {e}')
+    
+    # Remove aligned files (pattern: *_aligned.tif or *_aligned)
+    aligned_patterns = ['*_aligned.tif', '*_aligned']
+    for pattern in aligned_patterns:
+        aligned_files = glob(os.path.join(flight_path, pattern))
+        for aligned_file in aligned_files:
+            try:
+                os.remove(aligned_file)
+                removed_count += 1
+                logger.debug(f'[cleanup_intermediate_files] Removed aligned file: {aligned_file}')
+            except Exception as e:
+                logger.warning(f'[cleanup_intermediate_files] Failed to remove {aligned_file}: {e}')
+    
+    if removed_count > 0:
+        logger.info(f'[cleanup_intermediate_files] Cleaned up {removed_count} intermediate files from {flight_path}')
+
+
 def prepare_output(output_tifs, band_id):
     """
     Prepare an output path of a mosaic using dictionary of files to be mosaic.
@@ -1130,118 +1330,112 @@ def prepare_output(output_tifs, band_id):
 
 def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
     """
-    Mosaic list of files.
-    :param tiffs: The list of tif files.
-    :type tiffs: List
-    :param output_path: The output path
-    :type output_path: String
-    :param output_name: The output file name
-    :type output_name: String
-    :param band_number: The band number
-    :type band_number: Integer
-    :return:
-    :rtype:
+    Mosaic list of files using GDAL only (no SAGA dependency).
+    The input order is preserved so overlap priority is controlled by the
+    previously computed ordering logic.
     """
+    logger.info(f"[mosaic_files] Called with {len(tiffs) if tiffs else 0} files, output_name={output_name}, band={band_number}")
+    
     global STOP_RUN
-    # try:
-    # if rerun_failed:
-    # print (1, tiffs)
     if len(tiffs) == 0:
+        logger.warning(f"[mosaic_files] Empty tiffs list, returning None")
         return
 
-    if tiffs[0].endswith(('.tif', '_rf')):
-        tiffs = convert_tiffs_to_sdat(tiffs, params)
-        # print 'tiffs', tiffs
-    # try:
     if STOP_RUN:
+        logger.warning(f"[mosaic_files] STOP_RUN is True, returning None")
         return
-    if tiffs is None:
-        print ("All tiffs has issues.")
+
+    # Keep only existing rasters
+    logger.debug(f"[mosaic_files] Checking {len(tiffs)} files for existence")
+    tiffs = [tf for tf in tiffs if tf and os.path.isfile(tf)]
+    if not tiffs:
+        logger.warning('[mosaic_files] All tiffs have issues - none exist on disk')
         return
-    # print(tiffs)
-    tif_files = ';'.join(tiffs)
-    # except Exception as ex:
-    #     print(tiffs)
-    # print 'tif_files', tif_files
-    # except TypeError as ex:
-    #     tif_files = ';'.join(tiffs[0])
+
+    logger.info(f"[mosaic_files] {len(tiffs)} valid files found")
+    
+    # Check if these are hyperspectral files (ENVI format without .tif extension)
+    is_hyperspectral = not tiffs[0].endswith('.tif') and not tiffs[0].endswith('.tiff')
+    if is_hyperspectral:
+        logger.info(f"[mosaic_files] Detected hyperspectral files (non-TIF), delegating to mosaic_files_hyper")
+        return mosaic_files_hyper(tiffs, output_path, output_name, band_number, params=params)
     name = output_name.replace('-', '_')
-    moz_saga_path = os.path.join(output_path, '{}_{}_v6.sdat'.format(name, band_number))
     moz_tif_path = os.path.join(output_path, '{}_{}_v6.tif'.format(name, band_number))
-    # TODO add if cell size from input, get cell size from file using gdal
-    if params is not None:
-        if params.overwrite:
-            if os.path.isfile(moz_saga_path):
-                os.remove(moz_saga_path)
-            if os.path.isfile(moz_tif_path):
-                os.remove(moz_tif_path)
+    moz_vrt_path = os.path.join(output_path, '{}_{}_v6.vrt'.format(name, band_number))
+    failed_text = os.path.join(output_path, 'failed_{}_{}.txt'.format(name, band_number))
+    
+    logger.debug(f"[mosaic_files] Output will be: {moz_tif_path}")
 
-    if not os.path.isfile(moz_saga_path):
-        cmd = 'saga_cmd grid_tools "Mosaicking" -TARGET_DEFINITION 0 ' \
-              '-GRIDS "{}" -NAME "Mosaic" ' \
-              '-TYPE 8 -RESAMPLING {} -OVERLAP {} -BLEND_DIST {} -MATCH 0 ' \
-              '-TARGET_USER_SIZE {} ' \
-              '-TARGET_USER_FITS {} -TARGET_OUT_GRID ' \
-              '"{}"'.format(
-            tif_files, params.resampling_method, params.overlapping_area_val,
-            params.blend_dist, params.cell_size, params.fit, moz_saga_path
-        )
-        print(cmd)
-        result = call(cmd, shell=True)
+    # Skip mosaicking if output already exists and overwrite is not enabled
+    if os.path.isfile(moz_tif_path) and not (params is not None and params.overwrite):
+        logger.info(f"[mosaic_files] Output already exists, skipping: {moz_tif_path}")
+        if os.path.isfile(failed_text):
+            os.remove(failed_text)
+        return moz_tif_path
 
-    # if params is not None:
-    #     if params.overwrite:
-    #         if os.path.isfile(moz_tif_path):
-    #             os.remove(moz_tif_path)
+    if params is not None and params.overwrite:
+        for path in [moz_tif_path, moz_vrt_path]:
+            if os.path.isfile(path):
+                logger.info(f"[mosaic_files] Removing existing file (overwrite mode): {path}")
+                os.remove(path)
 
-    failed_text = saga_to_geotiff(band_number, moz_saga_path, moz_tif_path, name, output_path)
-
-    if not os.path.isfile(moz_saga_path):
-        # print('Failed to mosaic: ', tiffs)
-
+    logger.debug(f"[mosaic_files] Opening first file to get metadata: {tiffs[0]}")
+    first_ds = gdal.Open(tiffs[0])
+    if first_ds is None:
+        logger.error(f"[mosaic_files] Failed to open first file with GDAL: {tiffs[0]}")
         with open(failed_text, 'w') as file:
             file.write(','.join(tiffs))
         return None
 
-    for saga_path in tiffs:
+    band = first_ds.GetRasterBand(1)
+    nodata = band.GetNoDataValue()
+    if nodata is None:
+        nodata = 0
+    logger.debug(f"[mosaic_files] NoData value: {nodata}")
+    first_ds = None
 
-        delete_saga_files(saga_path)
-    return moz_saga_path
+    logger.info(f"[mosaic_files] Building VRT from {len(tiffs)} files")
+    vrt_path = _build_ordered_vrt(moz_vrt_path, tiffs, nodata, params=params)
+    if vrt_path is None:
+        logger.error(f"[mosaic_files] _build_ordered_vrt failed, returned None")
+        with open(failed_text, 'w') as file:
+            file.write(','.join(tiffs))
+        return None
+
+    logger.info(f"[mosaic_files] Materializing VRT to TIF: {moz_tif_path}")
+    result_tif = _materialize_vrt_to_tif(vrt_path, moz_tif_path, nodata, params=params)
+    _safe_remove(moz_vrt_path)
+
+    if result_tif is None or not os.path.isfile(result_tif):
+        logger.error(f"[mosaic_files] _materialize_vrt_to_tif failed or output doesn't exist: {result_tif}")
+        with open(failed_text, 'w') as file:
+            file.write(','.join(tiffs))
+        return None
+
+    if os.path.isfile(failed_text):
+        os.remove(failed_text)
+
+    logger.info(f"[mosaic_files] Successfully created mosaic: {moz_tif_path}")
+    return moz_tif_path
 
 
 def saga_to_geotiff(band_number, moz_saga_path, moz_tif_path, name, output_path):
-    failed_text = os.path.join(
-        output_path, 'failed_{}_{}.txt'.format(
-            name, band_number
-        )
-    )
-    if os.path.isfile(moz_saga_path):
-        raster = gdal.Open(moz_saga_path)
-        # if raster is None:
-        #     return None
-        if raster is not None:
-            band = raster.GetRasterBand(1)
-            if band.GetNoDataValue() is None:
-                nodata = 0
-            else:
-                nodata = band.GetNoDataValue()
-
-            # print('NODATA VALUE', band.GetNoDataValue(), nodata)
-
-            if not os.path.isfile(moz_tif_path):
-                cmd1 = 'gdal_translate -a_srs EPSG:32616 -of GTiff "{}" "{}" -a_nodata {}'.format(
-                    moz_saga_path, moz_tif_path, nodata
-                )
-                print (cmd1)
-                call(cmd1, shell=True)
-
-
-            if os.path.isfile(failed_text):
-                os.remove(failed_text)
+    """
+    Backward-compatible helper retained for callers. When the mosaic output
+    is already a GeoTIFF, this function just validates it and manages the
+    failed-text marker.
+    """
+    failed_text = os.path.join(output_path, 'failed_{}_{}.txt'.format(name, band_number))
+    candidate = moz_tif_path if os.path.isfile(moz_tif_path) else moz_saga_path
+    if candidate and os.path.isfile(candidate):
+        if os.path.isfile(failed_text):
+            os.remove(failed_text)
     return failed_text
 
 
 def get_file_number(tif_file, position):
+    #todo ADD FLIGHT, DATE, MISSION AS PARAM
+    # todo USE  BAND NUMBER OR FILE NUMBER AS PARAM INSTEAD OF POSITION
     """
     Gets the tif file number which could be band number or serial number.
     :param tif_file: The tif file path from which the band number is obtained.
@@ -1249,19 +1443,19 @@ def get_file_number(tif_file, position):
     :param position: The position of the band number or file number when split by underscore. 2 = band number and 3=file number
     :type position: Integer
     :return: The number extracted according to the position
-    :rtype: String
+    :rtype: Strings
     """
     try:
         integ = None
         file_name = os.path.basename(tif_file).split('.')[0]
         integers = [int(s) for s in file_name.split('_') if s.isdigit()]
-        # print (os.path.basename(tif_file).split('_'), integers)
-        if position == 1:
+        print (os.path.basename(tif_file).split('_'), integers)
+        if position == 1: # FILE NUMBER
             integ = integers[0]
-        if position == 2:
-            integ = integers[1]
-        if position == 3:
-            integ = integers[0]
+        if position == 2:  # BAND NUMBER
+            integ = integers[-1]
+        if position == 3: # FILE NUMBER
+            integ = integers[-2]
         # integ = re.findall(r'\d+', os.path.basename(tif_file).split('_')[-1 * position])[0]
         # print ('file number', integ)
         return integ
@@ -1312,10 +1506,11 @@ def get_first_file_number(list):
 def get_fligt_subfolders(proc_dir):
     flight_path = os.path.dirname(os.path.dirname(proc_dir))
     sub_dirs = glob(flight_path+'/*/')
+    logger.debug(f'[get_flight_subfolders] sub_dirs={sub_dirs}, flight_path={flight_path}')
     folders=  []
     for sub in sub_dirs:
         sub_d = os.path.basename(sub.rstrip('/'))
-        if '00' not in sub_d:
+        if 'DJI' not in sub_d:
             continue
         folders.append(sub_d)
     folders.sort()
@@ -1342,19 +1537,22 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
         if os.path.isdir(proc_dir):
             break
 
+    # Check for existing order files in output folder (if specified)
+    read_path = get_output_path(processing_path, params, is_hyperspectral=False)
+    
     output_tifs = {}
     for band_id in default_output_tifs.keys():
-        order_text = os.path.join(processing_path, '{}.txt'.format(band_id))
-        print ("Order text", order_text)
+        order_text = os.path.join(read_path, '{}.txt'.format(band_id))
+        logger.debug(f'[order_path] Order text: {order_text}')
         if not os.path.isfile(order_text):
             output_tifs[band_id] = []
         else:
-            print('Order already exists: ', order_text)
+            logger.info(f'[order_path] Order already exists: {order_text}')
             # if os.path.isfile(order_text):
             # file_order = OrderedDict()
             if params.overwrite_order:
                 os.remove(order_text)
-                print ('Removing order text: ', order_text)
+                logger.info(f'[order_path] Removing order text: {order_text}')
                 output_tifs[band_id] = []
             else:
                 with open(order_text, 'r') as order_file:
@@ -1407,6 +1605,19 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
     last_file_number = get_last_file_number(tif_files)
     # print (first_file_number, last_file_number )
     sub_folders = get_fligt_subfolders(proc_dir)
+
+    if len(sub_folders) == 0:
+        params.progress.emit(
+            'The parents directory of {} does not start with 00. Looking one level up'.format(proc_dir)
+        )
+        sub_folders = get_fligt_subfolders(os.path.dirname(proc_dir))
+    if len(sub_folders) == 0:
+        params.progress.emit(
+            'The flight folder is not well structured. Make sure the flight folder(s) - '
+            '{} are in folders starting with 00'.format(', '.join(params.flight_folders))
+        )
+        return None
+
     first_sub_folder = sub_folders[0]
     last_sub_folder = sub_folders[-1]
     # print('debug 5',  last_file_number, first_sub_folder, last_sub_folder, )
@@ -1414,8 +1625,11 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
     # print ('TTTT', tif_files)
     # print ('Debug3', last_file_number, sub_folders, hyperspectral_band)
     for i, tif_file in enumerate(tif_files):
-        if not hyperspectral_band:
+        band_number = str(get_file_number(tif_file, 2))
+
+        if not hyperspectral_band : # todo THIS SHOULD ONLY APPLY DAILY
             # ignore the last 10 files are they are landing files
+            logger.debug('[get_output_tiffs] get file num')
             band_number = str(get_file_number(tif_file, 2))
             # print (1,band_number, 'band_num', tif_file)
             if band_number is None:
@@ -1448,7 +1662,7 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
 
         else:
             band_number = '1'
-            order_text = os.path.join(processing_path, '{}.txt'.format(band_number))
+            order_text = os.path.join(read_path, '{}.txt'.format(band_number))
 
             if os.path.isfile(order_text):
                 if params.overwrite_order:
@@ -1478,7 +1692,6 @@ def order_path(processing_path, exclude=[], sub_dirs=[], limit=None, params=None
 
 
 def order_path_date(processing_path, exclude=[],  limit=None, params=None):
-
     """
     Orders files in a path according to their sun glint location.
     :param processing_path: The path containing the tif files.
@@ -1495,15 +1708,18 @@ def order_path_date(processing_path, exclude=[],  limit=None, params=None):
     #     if os.path.isdir(proc_dir):
     #         break
     # print 'Ordering: ', proc_dir
+    # Check for existing order files in output folder (if specified)
+    read_path = get_output_path(processing_path, params, is_hyperspectral=False)
+    
     output_tifs = {}
     for band_id in default_output_tifs.keys():
-        order_text = os.path.join(processing_path, '{}.txt'.format(band_id))
+        order_text = os.path.join(read_path, '{}.txt'.format(band_id))
         if not os.path.isfile(order_text):
             output_tifs[band_id] = []
         else:
             if params.overwrite_order: #
                 os.remove(order_text)
-                print('Removing order text: ', order_text)
+                logger.info(f'[order_path_date] Removing order text: {order_text}')
                 output_tifs[band_id] = []
             # print('Order already exists: ', order_text)
             # if os.path.isfile(order_text):
@@ -1518,7 +1734,7 @@ def order_path_date(processing_path, exclude=[],  limit=None, params=None):
                             if len(flight_folders) < 1:
                                 continue
                             txt_tiffs_fixed = []
-                            if flight_folders[0] in txt_tiffs[ 0]:  # TODO this link correction is only for the first flight folder
+                            if flight_folders[0] in txt_tiffs[0]:  # TODO this link correction is only for the first flight folder
 
                                 for txt in txt_tiffs:
                                     new_path = os.path.join(processing_path, flight_folders[0], os.path.basename(txt))
@@ -1539,11 +1755,11 @@ def order_path_date(processing_path, exclude=[],  limit=None, params=None):
         glob(processing_path + '/*final*.tif'), key=last_14chars
     )
     # print (processing_path + '/*final*.tif')
-    # print ('Matching Tiff: ', tif_files)
-
+    print ('Matching Tiff: ', tif_files)
+    # problem is here
     for tif_file in tif_files:
-        band_number = str(get_file_number(tif_file, 2))
-        # print 'Band ', band_number
+        band_number = str(get_file_number(tif_file, 1))
+        print ('Band ', band_number)
         if band_number is None:
             continue
         # print output_tifs
@@ -1560,7 +1776,7 @@ def order_path_date(processing_path, exclude=[],  limit=None, params=None):
             break
 
         output_tifs[band_number].append(tif_file)
-    # print("Ordering: ", output_tifs)
+    logger.debug(f'[order_path_mission] Ordering: {output_tifs}')
     file_order = order_list_of_files(output_tifs, params=params)
 
     return file_order
@@ -1577,16 +1793,19 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
     """
     default_output_tifs = {'1': [], '2': [], '3': [], '4': [], '5': []}
 
+    # Check for existing order files in output folder (if specified)
+    read_path = get_output_path(processing_path, params, is_hyperspectral=False)
+    
     output_tifs = {}
     for band_id in default_output_tifs.keys():
-        order_text = os.path.join(processing_path, '{}.txt'.format(output_name,band_id))
+        order_text = os.path.join(read_path, '{}.txt'.format(output_name,band_id))
         if not os.path.isfile(order_text):
             output_tifs[band_id] = []
         else:
 
             if params.overwrite_order:  #
                 os.remove(order_text)
-                print('Removing order text: ', order_text)
+                logger.info(f'[order_path_mission] Removing order text: {order_text}')
                 output_tifs[band_id] = []
             else:
                 with open(order_text, 'r') as order_file:
@@ -1621,11 +1840,32 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
     # for curr_path, curr_sub_dirs, files in os.walk(processing_path):
     tif_files = sorted(glob('{0}/{1}*.tif'.format(
         processing_path, output_name.replace('-','*').replace('_','*'))), key=last_14chars)
+    
+    # If no files found with mission name pattern, look for hyperspectral flight mosaics (*_v6.tif)
+    is_hyperspectral_mission = False
+    if len(tif_files) == 0:
+        # Look in output folder for flight mosaics
+        search_path = get_output_path(processing_path, params, is_hyperspectral=False)
+        # Recursively find all *_v6.tif files in subdirectories
+        all_v6_files = sorted(glob(os.path.join(search_path, '**', '*_v6.tif'), recursive=True), key=last_14chars)
+        # Filter out mission-level mosaics (files that start with the mission name)
+        mission_prefix = output_name.replace('-', '_')  # e.g., "2018-03" -> "2018_03"
+        tif_files = []
+        for tif in all_v6_files:
+            basename = os.path.basename(tif)
+            # Exclude mission mosaics like "2018_03_1_v6.tif" or "2018_03_100152_Flight6_..._v6.tif"
+            if not basename.startswith(mission_prefix):
+                tif_files.append(tif)
+            else:
+                logger.debug(f'[order_path_mission] Excluding mission mosaic from order list: {basename}')
+        logger.info(f'[order_path_mission] Found {len(tif_files)} hyperspectral flight mosaics (excluded {len(all_v6_files) - len(tif_files)} mission mosaics)')
+        is_hyperspectral_mission = True
+    
     # print('GLOB', processing_path + '*/{}*.tif'.format(output_name)), tif_files
     # print ('Matching Tiff for  ', tif_files)
 
     for tif_file in tif_files:
-        band_number = str(get_file_number(tif_file, 1))
+        band_number = str(get_file_number(tif_file, 2))
         print (band_number)
         # print('Band ', band_number, tif_file)
         if band_number is None:
@@ -1644,6 +1884,13 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
                 break
 
         output_tifs[band_number].append(tif_file)
+    
+    # For hyperspectral mission mosaics, skip expensive sunglint ordering
+    # since flight mosaics are already internally ordered
+    if is_hyperspectral_mission:
+        logger.info(f'[order_path_mission] Skipping sunglint ordering for hyperspectral flight mosaics (already ordered)')
+        return output_tifs
+    
     # print("Ordering: ", output_tifs)
     file_order = order_list_of_files(output_tifs, params=params)
 
@@ -1958,7 +2205,7 @@ def group_by_continuity(iterable, type='', params=None):
         group2 = stack_small_groups(group, key, params=params)
         new_group[key] = group2
 
-    print ('Final group o', new_group)
+    logger.debug(f'[mosaic_from_order_text] Final group: {new_group}')
     return new_group
 
 
@@ -1978,9 +2225,12 @@ def group_mosaic_files(tiffs, output_path, name, band_id, group_mosaic=False, pa
     :return: The final output mosaiced path that combines everything
     :rtype: String
     """
+    logger.info(f'[group_mosaic_files] Called: name={name}, band={band_id}, group_mosaic={group_mosaic}, tiffs_type={type(tiffs).__name__}')
+    
     moz_group = []
     moz_sdat = []
     if tiffs is None:
+        logger.warning(f'[group_mosaic_files] tiffs is None, returning')
         return
     moz_groups = OrderedDict()
     # print ("groups ! ", tiffs)
@@ -1989,12 +2239,14 @@ def group_mosaic_files(tiffs, output_path, name, band_id, group_mosaic=False, pa
     else:
         groups_count = len([tf for tf in tiffs.values()])
 
+    logger.info(f'[group_mosaic_files] Processing {groups_count} groups to: {output_path}')
     # params.progress_dlg.setRange(0, groups_count)
     params.progress.emit('Mosaicking files to: {}'.format(output_path))
     name = name.replace('-', '_')
-    print ('TIF LIST1111 ', tiffs)
-    print ('Group mosaic ', group_mosaic)
+    logger.debug(f'[group_mosaic_files] TIF LIST: {tiffs}')
+    logger.debug(f'[group_mosaic_files] Group mosaic: {group_mosaic}')
     if group_mosaic: #flight
+        logger.info(f'[group_mosaic_files] group_mosaic=True path')
         i = 0
         for gr_id, tiff_ls in tiffs.items():
 
@@ -2038,38 +2290,31 @@ def group_mosaic_files(tiffs, output_path, name, band_id, group_mosaic=False, pa
             moz_path = mosaic_files(
                 ord_tiffs, output_path, name + '_final', gr_id, params=params
             )
-            # print (moz_path)
 
-            # params.progress_dlg.setValue(j)
             j = j + 0
             if moz_path is not None:
                 moz_group.append(moz_path.replace('.sdat', '.tif'))
                 moz_sdat.append(moz_path)
-
+                params.progress.emit('Mosaick output: {}'.format(moz_path))
 
 
     else:
         # print ('Mission moz ',  output_path, name, band_id)
         # for tiff_ls in tiffs:
+        logger.info(f'[group_mosaic_files] group_mosaic=False path - calling mosaic_files with {len(tiffs) if isinstance(tiffs, list) else "dict"} tiffs')
         moz_path = mosaic_files(
             tiffs, output_path, name, band_id, params=params
         )
+        logger.info(f'[group_mosaic_files] mosaic_files returned: {moz_path}')
 
         # params.progress_dlg.setValue(groups_count)
         # print 'moz_path', moz_path
         if moz_path is not None:
+            logger.info(f'[group_mosaic_files] Appending result to moz_sdat: {moz_path}')
             moz_sdat.append(moz_path)
             moz_group.append(moz_path.replace('.sdat', '.tif'))
 
-        # params.iface.addRasterLayer(moz_path, os.path.basename(moz_path))
-
-        # moz_path.replace('.sdat', '.tif')
-        # params.iface.addRasterLayer(
-        #     moz_path.replace('.sdat', '.tif'),
-        #     os.path.basename(moz_path.replace('.sdat', ''))
-        # )
-
-        # print moz_path
+            params.progress.emit('Mosaick output: {}'.format(moz_path))
     return moz_group
 
 
@@ -2077,39 +2322,93 @@ def save_ungrouped_orders(path, sub_dirs=None, output_name=None, params=None):
     file_order = OrderedDict()
 
     combine_order_text = True
+    is_hyperspectral = False
+    
+    # Determine if this is hyperspectral before checking for existing orders
+    temp_is_hyperspectral = (sub_dirs is None and output_name is None)
+    
+    # Check if order files or output mosaics already exist when overwrite is disabled
+    if not params.overwrite:
+        write_path = get_output_path(path, params, is_hyperspectral=temp_is_hyperspectral)
+        
+        # Check for existing output mosaic files first
+        if os.path.isdir(write_path):
+            # For hyperspectral flights, look for *_v6.tif files
+            if temp_is_hyperspectral:
+                existing_mosaics = glob(os.path.join(write_path, '*_v6.tif'))
+                if len(existing_mosaics) > 0:
+                    logger.info(f'[save_ungrouped_orders] Output mosaic already exists and overwrite=False, skipping ordering: {write_path}')
+                    return True
+        
+        # Look for specific order files based on the mode
+        existing_orders = []
+        if os.path.isdir(write_path):
+            # For mission mode (output_name is 7-char like "2019-07"), look for band files like "1.txt"
+            # For flight/hyperspectral mode, look for flight-specific order files
+            if output_name is not None and len(output_name) == 7:
+                # Mission mode - look for simple band number files
+                for band_id in ['1', '2', '3', '4', '5']:
+                    order_file = os.path.join(write_path, f'{band_id}.txt')
+                    if os.path.isfile(order_file):
+                        existing_orders.append(order_file)
+            else:
+                # Flight/hyperspectral/date mode - look for any .txt files
+                for f in os.listdir(write_path):
+                    if f.endswith('.txt') and not f.startswith('failed_'):
+                        existing_orders.append(os.path.join(write_path, f))
+        
+        if len(existing_orders) > 0:
+            logger.info(f'[save_ungrouped_orders] Order files already exist and overwrite=False, skipping ordering: {write_path}')
+            return True
+    
     if sub_dirs is not None: #fligt
         # print('Started ordering flight data')
         file_order = order_path(path, sub_dirs=sub_dirs, params=params)
         # print (file_order)
-    print (path, sub_dirs, output_name)
+    logger.debug(f'[save_ungrouped_orders] output_name={output_name}, path={path}, sub_dirs={sub_dirs}')
     if sub_dirs is None and output_name is None: # hyperspectral and no sub-folder
-        print ('Started ordering hyperspectral data')
-        file_order = order_path(path, params=params)
+        params.progress.emit('Started ordering hyperspectral data')
+        params.progress.emit(f"Trying hyperspectral detection for: {path}")
+        file_order = order_hyperspectral_folder(path, params=params)
+        is_hyperspectral = True
+        if file_order and len(file_order) > 0:
+            params.progress.emit(f"Hyperspectral files detected: {sum(len(v) for v in file_order.values())} files")
+        else:
+            params.progress.emit(f"No hyperspectral files detected in: {path}")
         # print (file_order)
     if output_name is not None:
         # print (output_name, len(output_name))
         if len(output_name) == 10:  # daily YYYY-MM_YYYY-MM-DD
-            # print('Started ordering daily data')
+            logger.info('[save_ungrouped_orders] Started ordering daily data')
             file_order = order_path_date(path, params=params)
 
         else:  # mission
-            # print('Started ordering mission data')
+            logger.info('[save_ungrouped_orders] Started ordering mission data')
             file_order = order_path_mission(path, output_name=output_name, params=params)
-            combine_order_text = False# different order text for each mission
+            combine_order_text = False # different order text for each mission
     # If no existing orders found use the file orders generated
     # for file_order in file_orders:
     if file_order is None:
         return False
+    
+    # Get output path (use mirrored structure if output_folder specified)
+    write_path = get_output_path(path, params, is_hyperspectral=is_hyperspectral)
+    
+    # Create order files per group (FL groups for hyperspectral, bands for MicaSense)
     for idx, tiffs in file_order.items():
-        # print (1892, tiffs)
         if len(tiffs) == 0:
             continue
-        # output_path, name = prepare_output(file_order, idx)
-        order_txt_name = '{}.txt'.format(idx)
-        # if not combine_order_text:
-        #     order_txt_name =  '{}_{}.txt'.format(output_name,idx)
-        order_text = os.path.join(path, order_txt_name)
-        # print("-----WRITTING ORDERS! ", order_text, '-----')
+        
+        # For hyperspectral data, include flight folder name in order filename
+        # to prevent overwriting when multiple flights share the same parent folder
+        if is_hyperspectral:
+            flight_name = os.path.basename(path)
+            order_txt_name = '{}_{}.txt'.format(flight_name, idx)
+        else:
+            order_txt_name = '{}.txt'.format(idx)
+        
+        order_text = os.path.join(write_path, order_txt_name)
+        logger.info(f'[save_ungrouped_orders] Writing order file: {order_text} with {len(tiffs)} files')
         with open(order_text, 'w') as file:
             file.write(','.join(tiffs))
 
@@ -2126,59 +2425,188 @@ def mosaic_from_order_text(curr_path, output_prefix='gr_', type='', params=None)
 
     # print   ( params.flight_folders.split(','))
     # return
-    for i in range(1, 6):  # for each band id
+    
+    # Determine where to read order files from (output folder if specified, otherwise input folder)
+    # Check if this is hyperspectral based on folder pattern (flight folder) or type (mission)
+    is_hyperspectral = re.match(r'^\d+_Flight\d+[a-zA-Z]?_\d{4}_\d{2}_\d{2}', os.path.basename(curr_path))
+    
+    # For mission-level mosaicking, check if output folder exists with flight mosaics
+    if type == 'mission' and not is_hyperspectral and params and params.output_folder:
+        # Try to detect hyperspectral by checking if output folder has *_v6.tif files
+        # Use recursive search to handle both flat (2018-03) and nested (2019-07) structures
+        potential_output = get_output_path(curr_path, params, is_hyperspectral=False)
+        logger.info(f'[mosaic_from_order_text] Checking for hyperspectral data at: {potential_output}')
+        if os.path.isdir(potential_output):
+            v6_files = glob(os.path.join(potential_output, '**', '*_v6.tif'), recursive=True)
+            logger.info(f'[mosaic_from_order_text] Found {len(v6_files)} *_v6.tif files')
+            if len(v6_files) > 0:
+                logger.info(f'[mosaic_from_order_text] Detected hyperspectral mission data in {potential_output} ({len(v6_files)} files)')
+                is_hyperspectral = True
+        else:
+            logger.warning(f'[mosaic_from_order_text] Output directory does not exist: {potential_output}')
+    
+    read_path = get_output_path(curr_path, params, is_hyperspectral=bool(is_hyperspectral))
+    
+    # Find all .txt order files in the folder (supports hyperspectral with many FL numbers)
+    all_txt_files = glob(os.path.join(read_path, '*.txt'))
+    logger.info(f'[mosaic_from_order_text] Found {len(all_txt_files)} .txt files in {read_path}')
+    
+    # Filter out non-order files (readme, failed files, etc.)
+    excluded_names = ['readme', 'readme.txt', 'README', 'README.txt', 'notes', 'info']
+    order_files = []
+    flight_name = os.path.basename(curr_path)
+    for txt_file in all_txt_files:
+        basename = os.path.basename(txt_file).lower()
+        # Skip files that start with "failed_", "temp_", or match excluded names
+        if basename.startswith('failed_') or basename.startswith('temp_') or any(excl in basename for excl in excluded_names):
+            logger.debug(f'[save_ungrouped_orders] Skipping non-order file: {txt_file}')
+            continue
+        # For hyperspectral FLIGHT data, only include order files matching this flight folder name
+        # For mission-level, include ONLY simple numbered order files (1.txt, 2.txt), exclude flight-specific files
+        if is_hyperspectral and type != 'mission':
+            if basename.startswith(flight_name.lower() + '_'):
+                order_files.append(txt_file)
+            else:
+                logger.debug(f'[save_ungrouped_orders] Skipping order file for different flight: {txt_file}')
+        elif is_hyperspectral and type == 'mission':
+            # For mission-level, only include simple numbered files (1.txt, 2.txt, etc.)
+            # Exclude flight-specific files like "100152_Flight6_2018_03_14_17_44_15_1.txt"
+            if basename.replace('.txt', '').isdigit():
+                order_files.append(txt_file)
+                logger.info(f'[mosaic_from_order_text] Including mission-level order file: {basename}')
+            else:
+                logger.debug(f'[mosaic_from_order_text] Skipping flight-level order file for mission: {basename}')
+        else:
+            order_files.append(txt_file)
+    
+    logger.info(f'[mosaic_from_order_text] After filtering: {len(order_files)} valid order files')
+    
+    if len(order_files) > 0:
+        logger.info(f'[mosaic_from_order_text] Using NEW order file processing path')
+        # Process all found .txt files
+        for order_file in order_files:
+            basename = os.path.basename(order_file)
+            # Extract FL number or band ID from filename
+            # For hyperspectral flight: "100147_Flight1_2018_03_13_15_50_56_1.txt" -> "1"
+            # For hyperspectral mission: "1.txt" -> "1"
+            # For regular: "1.txt" -> "1", "FL3.txt" -> "FL3"
+            if is_hyperspectral and type != 'mission':
+                # Remove flight folder name prefix and .txt suffix (for flight-level only)
+                fl_id = basename.replace(flight_name + '_', '').replace('.txt', '')
+            else:
+                fl_id = basename.replace('.txt', '')
+            logger.debug(f'[save_ungrouped_orders] Order file exists={os.path.isfile(order_file)}: {order_file}')
+            if os.path.isfile(order_file):
+                with open(order_file, 'r') as file:
+                    txt_tiffs = file.read().replace('\n', '')
+                    txt_tiffs = txt_tiffs.split(',')
+                    # group_mosaic_files(txt_tiffs.split(','), output_path, name, idx)
+                    if len(txt_tiffs) > 0:
+                        # For hyperspectral mission mosaicking, order files contain absolute paths
+                        # to flight mosaics in output folder - don't try to "fix" them
+                        logger.info(f'[mosaic_from_order_text] Processing order file - is_hyperspectral={is_hyperspectral}, type={type}, fl_id={fl_id}, num_files={len(txt_tiffs)}')
+                        if is_hyperspectral and type == 'mission':
+                            # Use paths as-is from order file (they point to output folder mosaics)
+                            order_texts[fl_id] = txt_tiffs
+                            logger.info(f'[mosaic_from_order_text] Using paths from order file for hyperspectral mission: {txt_tiffs[0] if txt_tiffs else "none"}')
+                        elif not os.path.isfile(txt_tiffs[0]):  # if order file path is invalid if folder moved
+                            flight_folders = params.flight_folders.split(',')
+                            # print (flight_folders)
+                            if len(flight_folders) < 1:
+                                continue
+                            txt_tiffs_fixed = []
+                            if len(flight_folders[0].strip()) > 0 and flight_folders[0] in txt_tiffs[
+                                0]:  # TODO this link correction is only for the first flight folder
 
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(
+                                        curr_path, flight_folders[0], os.path.basename(txt))
+                                    print (new_path)
+                                    txt_tiffs_fixed.append(new_path)
 
-        # if type != 'mission':
-        order_text = os.path.join(curr_path, '{}.txt'.format(i))
-        print (os.path.isfile(order_text), order_text)
-        # else:
-        #     order_text = os.path.join(curr_path, '{}_{}.txt'.format(output_prefix,i))
-        if os.path.isfile(order_text):
-            with open(order_text, 'r') as file:
-                txt_tiffs = file.read().replace('\n', '')
-                txt_tiffs = txt_tiffs.split(',')
-                # group_mosaic_files(txt_tiffs.split(','), output_path, name, idx)
-                if len(txt_tiffs) > 0:
-                    if not os.path.isfile(txt_tiffs[0]):  # if order file path is invalid if folder moved
-                        flight_folders = params.flight_folders.split(',')
-                        # print (flight_folders)
-                        if len(flight_folders) < 1:
-                            continue
-                        txt_tiffs_fixed = []
-                        if flight_folders[0] in txt_tiffs[
-                            0]:  # TODO this link correction is only for the first flight folder
-
-                            for txt in txt_tiffs:
-                                new_path = os.path.join(
-                                    curr_path, flight_folders[0], os.path.basename(txt))
-                                print (new_path)
-                                txt_tiffs_fixed.append(new_path)
-
+                            else:
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(curr_path, os.path.basename(txt))
+                                    txt_tiffs_fixed.append(new_path)
+                            order_texts[fl_id] = txt_tiffs_fixed
                         else:
-                            for txt in txt_tiffs:
-                                new_path = os.path.join(curr_path, os.path.basename(txt))
-                                txt_tiffs_fixed.append(new_path)
-                        order_texts[str(i)] = txt_tiffs_fixed
-                    else:
-                        order_texts[str(i)] = txt_tiffs
+                            order_texts[fl_id] = txt_tiffs
+    else:
+        # Fallback to old 1-5 band behavior for backwards compatibility
+        logger.info(f'[mosaic_from_order_text] Using FALLBACK (1-5 band) processing path')
+        for i in range(1, 6):  # for each band id
+            # Read order files from output folder (read_path) not input folder (curr_path)
+            order_text = os.path.join(read_path, '{}.txt'.format(i))
+            logger.debug(f'[save_ungrouped_orders] Order text exists={os.path.isfile(order_text)}: {order_text}')
+            if os.path.isfile(order_text):
+                with open(order_text, 'r') as file:
+                    txt_tiffs = file.read().replace('\n', '')
+                    txt_tiffs = txt_tiffs.split(',')
+                    if len(txt_tiffs) > 0:
+                        # For hyperspectral mission, use paths as-is from order file
+                        if is_hyperspectral and type == 'mission':
+                            order_texts[str(i)] = txt_tiffs
+                            logger.info(f'[mosaic_from_order_text] Using paths from order file for hyperspectral mission band {i}: {txt_tiffs[0] if txt_tiffs else "none"}')
+                        elif not os.path.isfile(txt_tiffs[0]):
+                            flight_folders = params.flight_folders.split(',')
+                            if len(flight_folders) < 1:
+                                continue
+                            txt_tiffs_fixed = []
+                            if flight_folders[0] in txt_tiffs[0]:
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(
+                                        curr_path, flight_folders[0], os.path.basename(txt))
+                                    txt_tiffs_fixed.append(new_path)
+                            else:
+                                for txt in txt_tiffs:
+                                    new_path = os.path.join(curr_path, os.path.basename(txt))
+                                    txt_tiffs_fixed.append(new_path)
+                            order_texts[str(i)] = txt_tiffs_fixed
+                        else:
+                            order_texts[str(i)] = txt_tiffs
 
     # print('order_texts', order_texts)
     # TODO continue from here. Group files are not ordered!
-    if type == 'flight':
-        # group files by their order
+    
+    # Check if these are hyperspectral files (no .tif extension or _rf files)
+    # Hyperspectral files are already ordered by order_hyperspectral_folder, so skip grouping
+    # Only do this check if not already detected as hyperspectral earlier (mission-level detection)
+    if not is_hyperspectral and len(order_texts) > 0:
+        first_key = list(order_texts.keys())[0]
+        if len(order_texts[first_key]) > 0:
+            first_file = order_texts[first_key][0]
+            # Hyperspectral files don't have .tif extension or end with _rf
+            if not first_file.endswith('.tif') or first_file.endswith('_rf'):
+                is_hyperspectral = True
+                logger.info(f'[mosaic_from_order_text] Detected hyperspectral files - skipping grouping: {first_file}')
+    
+    if type == 'flight' and not is_hyperspectral:
+        # group files by their order (for RGB/multispectral .tif files)
         groups = group_by_continuity(order_texts, type=type, params=params)
         group_mosaic = True
     else:
+        # For hyperspectral or non-flight, use order as-is
+        if is_hyperspectral:
+            logger.info('[mosaic_from_order_text] Hyperspectral files already ordered, skipping group_by_continuity')
+        else:
+            logger.warning(f'[mosaic_from_order_text] Not ordered: {order_texts}')
         groups = order_texts
         group_mosaic = False
 
     # print(type, "Groups ", groups)
-    # Go to the previous folder
-    # if type=='mission':
-    #     output_path = curr_path
-    # else:
-    output_path = os.path.dirname(curr_path.rstrip('/').rstrip('\\'))
+    # Determine output path for mosaics
+    # If output_folder specified, use mirrored structure; otherwise use parent of curr_path
+    if params.output_folder and params.output_folder != '':
+        # Use mirrored output structure
+        # For hyperspectral, read_path is already the parent folder (flight stripped)
+        # For regular data, read_path includes flight folder, so go up one level
+        if is_hyperspectral:
+            output_path = read_path.rstrip('/').rstrip('\\')
+        else:
+            output_path = os.path.dirname(read_path.rstrip('/').rstrip('\\'))
+    else:
+        # Original behavior - go to parent folder
+        output_path = os.path.dirname(curr_path.rstrip('/').rstrip('\\'))
     # make sure to save data to date path.
     if not is_date(os.path.basename(output_path), 10):
         paths = os.path.split(output_path)
@@ -2195,27 +2623,37 @@ def mosaic_from_order_text(curr_path, output_prefix='gr_', type='', params=None)
     moz_groups = {}
     # for i in range(1, 6):  # for each band id
     # print ('TO MOZ', groups, output_prefix)
+
     for gr_id, gr_tiffs in groups.items():
         # output_prefix = "%02d" % (int(output_prefix),)
-
+        logger.debug(f'[mosaic_from_order_text] gr_tiffs count: {len(gr_tiffs) if gr_tiffs else 0}')
         if gr_tiffs is None:
             continue
-        if len(gr_tiffs) > 1:
+        logger.info(f'[mosaic_from_order_text] gr_tiffs: {len(gr_tiffs)} files')
+        if type == 'flight':
             moz_group = group_mosaic_files(
                 gr_tiffs, output_path, output_prefix, gr_id,
                 group_mosaic=group_mosaic, params=params
             )
             moz_groups[gr_id] = moz_group
 
-        elif len(gr_tiffs) == 1:
-            moz_group =  os.path.join(
-                output_path, '{}_{}_v6.tif'.format(output_prefix.replace('-', '_') ,gr_id)
-            )
-            if type != 'flight':
+        else:
 
+            if len(gr_tiffs) == 1:
+                moz_group = os.path.join(
+                    output_path, '{}_{}_v6.tif'.format(output_prefix.replace('-', '_'), gr_id)
+                )
+                print('GROUP TIFF ', gr_tiffs[0], moz_group, gr_id)
                 shutil.copyfile(gr_tiffs[0], moz_group)
 
-            moz_groups[gr_id] = moz_group
+                moz_groups[gr_id] = moz_group
+            else:
+                print ('group tiff 2 ', gr_tiffs, output_path)
+                moz_group = group_mosaic_files(
+                    gr_tiffs, output_path, output_prefix, gr_id,
+                    group_mosaic=group_mosaic, params=params
+                )
+                moz_groups[gr_id] = moz_group
 
     return moz_groups
 
@@ -2229,6 +2667,14 @@ def mosaic_by_flight(params):
     :rtype:
     """
     for curr_path, curr_sub_dirs, files in os.walk(params.data_folder):
+        # Skip FlightPath sub-folders inside flight folders - they should not be mirrored
+        curr_basename = os.path.basename(curr_path)
+        parent_dir = os.path.dirname(curr_path)
+        parent_basename = os.path.basename(parent_dir)
+        if re.match(r'^FlightPath\d+$', curr_basename) and re.match(r'^\d+_Flight\d+', parent_basename):
+            logger.debug(f'[mosaic_by_flight] Skipping FlightPath sub-folder: {curr_path}')
+            continue
+        
         # print ("Curr dirs", curr_path)
         sub_dirs = params.flight_folders.split(',')
         #TODO pick folders that are the lowest in the tree as sub-folder
@@ -2236,9 +2682,9 @@ def mosaic_by_flight(params):
         if len(params.flight_folders.strip()) > 0:
             sub_dirs = [d.strip() for d in sub_dirs]
             intersect_dirs = list(set(curr_sub_dirs).intersection(sub_dirs))
-            # print ('intersect ', intersect_dirs)
+            print (2252, 'intersect ', intersect_dirs)
             if len(intersect_dirs) > 0:
-                print('Started ordering for flight {}'.format(curr_path))
+                logger.info(f'[mosaic_by_flight] Started ordering for flight: {curr_path}')
                 params.progress.emit('Started ordering {}'.format(curr_path))
                 result = save_ungrouped_orders(
                     curr_path, sub_dirs=intersect_dirs, params=params
@@ -2246,8 +2692,14 @@ def mosaic_by_flight(params):
                 if result:
                     params.progress.emit('Finished ordering {}'.format(curr_path))
 
-        else: # hyerspectral
-            print('Started ordering for flight hyper {}'.format(curr_path))
+        else: # hyperspectral
+            # Skip parent folders that contain flight folders (process flight folders directly)
+            # But DO NOT skip flight folders that only contain FlightPath sub-folders
+            non_flightpath_subdirs = [d for d in curr_sub_dirs if not re.match(r'^FlightPath\d+$', d)]
+            if len(non_flightpath_subdirs) > 0:
+                logger.debug(f'[mosaic_by_flight] Skipping parent folder with non-FlightPath sub-folders: {curr_path}')
+                continue
+            logger.info(f'[mosaic_by_flight] Started ordering for flight hyper: {curr_path}')
             params.progress.emit('Started ordering {}'.format(curr_path))
             result = save_ungrouped_orders(
                 curr_path, sub_dirs=None, params=params
@@ -2256,6 +2708,14 @@ def mosaic_by_flight(params):
                 params.progress.emit('Finished ordering {}'.format(curr_path))
 
     for curr_path, curr_sub_dirs, files in os.walk(params.data_folder):
+        # Skip FlightPath sub-folders inside flight folders - they should not be mirrored
+        curr_basename = os.path.basename(curr_path)
+        parent_dir = os.path.dirname(curr_path)
+        parent_basename = os.path.basename(parent_dir)
+        if re.match(r'^FlightPath\d+$', curr_basename) and re.match(r'^\d+_Flight\d+', parent_basename):
+            logger.debug(f'[mosaic_by_flight] Skipping FlightPath sub-folder during mosaicking: {curr_path}')
+            continue
+        
         if STOP_RUN:
             return False
 
@@ -2273,6 +2733,7 @@ def mosaic_by_flight(params):
                 moz_groups = mosaic_from_order_text(
                     curr_path, output_prefix=name, type='flight', params=params
                 )
+
                 if moz_groups is None:
                     continue
                 if params.flight_map:
@@ -2282,11 +2743,22 @@ def mosaic_by_flight(params):
                             params.iface.addRasterLayer(tif, os.path.basename(tif))
 
                 params.progress.emit('Finished mosaicking {}'.format(curr_path))
+                
+                # Clean up intermediate VRT and aligned files
+                cleanup_intermediate_files(curr_path)
         else:
+            # Skip parent folders that contain flight folders (process flight folders directly)
+            # But DO NOT skip flight folders that only contain FlightPath sub-folders
+            non_flightpath_subdirs = [d for d in curr_sub_dirs if not re.match(r'^FlightPath\d+$', d)]
+            if len(non_flightpath_subdirs) > 0:
+                logger.debug(f'[mosaic_by_flight] Skipping parent folder with non-FlightPath sub-folders during mosaicking: {curr_path}')
+                continue
             curr_path = curr_path.rstrip('/')
             curr_path = curr_path.rstrip('\\')
             paths = curr_path.split('/')
-            name = str('_'.join(paths[-2:]))
+            # For hyperspectral, use just the flight folder name as prefix
+            # (e.g., "100147_Flight1_2018_03_13_15_50_56" not "Hyperspectral_Deliverables_100147_Flight1_...")
+            name = os.path.basename(curr_path)
             # TODO Make sure find a way to add index on aggregates - final moz
             params.progress.emit('Started mosaicking {}'.format(curr_path))
             moz_groups = mosaic_from_order_text(
@@ -2301,6 +2773,9 @@ def mosaic_by_flight(params):
                         params.iface.addRasterLayer(tif, os.path.basename(tif))
 
             params.progress.emit('Finished mosaicking {}'.format(curr_path))
+            
+            # Clean up intermediate VRT and aligned files
+            cleanup_intermediate_files(curr_path)
 
     return True
 
@@ -2361,6 +2836,7 @@ def mosaic_by_date(params):
                 curr_path, output_prefix=folder,
                 type='date', params=params
             )
+            print("moz_groups", moz_groups)
             # date_paths.append(curr_path)
             if params.date_map:
                 for band, moz_group in moz_groups.items():
@@ -2387,9 +2863,9 @@ def mosaic_by_mission(params):
         curr_path = curr_path.rstrip('\\')
         folder = os.path.basename(curr_path)
 
-        # print (is_date(folder, 7), folder, curr_path)
+        logger.debug(f'[mosaic_by_mission] flight={is_date(folder, 7)}, folder={folder}, path={curr_path}')
         if is_date(folder, 7):
-            print ('OUTPUT ', 'saving')
+            logger.info(f'[mosaic_by_mission] Saving output for: {folder}')
             save_ungrouped_orders(
                 curr_path, output_name=folder, params=params
             )
@@ -2403,10 +2879,13 @@ def mosaic_by_mission(params):
             moz_groups = mosaic_from_order_text(
                 curr_path, output_prefix=folder, type='mission', params=params
             )
+            root_output_tif = create_root_mission_mosaic(curr_path, params)
             if params.mission_map:
                 for band, moz_group in moz_groups.items():
                     for tif in moz_group:
                         params.iface.addRasterLayer(tif, os.path.basename(tif))
+                if root_output_tif is not None:
+                    params.iface.addRasterLayer(root_output_tif, os.path.basename(root_output_tif))
 
 
 def process_raster_path(path):
@@ -2428,77 +2907,18 @@ def process_raster_path(path):
 
 
 def convert_tiffs_to_sdat(tiffs, params=None):
+    """
+    Kept for backward compatibility. In the GDAL-only workflow we mosaic the
+    input rasters directly, so this function now simply validates and returns
+    the original raster list.
+    """
     global STOP_RUN
-    # for gcp_path, sub_dirs, files in os.walk(path):
     tiffs2 = []
-
     for tif_path in tiffs:
         if STOP_RUN:
             break
-        raster = gdal.Open(tif_path)
-        if tif_path.endswith('_rf'):
-            nodata = 0
-        else:
-            if raster is None:
-                print('Bad raster ', tif_path)
-                return None
-
-            band = raster.GetRasterBand(1)
-            if band.GetNoDataValue() is None:
-                nodata = 0
-            else:
-                nodata = band.GetNoDataValue()
-
-        # print('NODATA VALUE CONV', band.GetNoDataValue(), nodata)
-
-        # print check_output(['python', 'check_integrity.py', tif_path])
-        if tif_path.endswith('.tif'):
-            saga_path = tif_path.replace('.tif', '_.sdat')
-        else:
-            saga_path = '{}_.sdat'.format(tif_path)
-        # if os.path.isfile(saga_path):
-        #     tiffs2.append(tif_path.replace('.tif', '.sdat'))
-        #     result = 1
-        # else:
-        result = -1
-        print ('Overwrite ', params.overwrite)
-        if params.overwrite:
-            if os.path.isfile(saga_path):
-                os.remove(saga_path)
-        if not os.path.isfile(saga_path):
-        #     if params.overwrite is not None:
-        #
-        #             cmd = 'saga_cmd io_gdal 1 -GRIDS "{}" -FILE "{}" -FORMAT 43'.format(
-        #                 tif_path, saga_path
-        #             )
-        #             print('1', 'overwriting', cmd)
-        #             result = call(cmd, shell=True)
-        # else:
-            cmd = 'saga_cmd io_gdal 1 -GRIDS "{}" -FILE "{}" -FORMAT 43'.format(
-                tif_path, saga_path
-            )
-            print (cmd)
-            result = call(cmd, shell=True)
-
-        #     print ('2', 'creating new ', cmd)
-        #
-        # print('Overwrite ', params.overwrite, result)
-
-        if result < 1:
-            #TODO get crs from input or put it as parameter of the GUI
-            final_saga_path = saga_path.replace('_.sdat', '.sdat')
-            cmd2 = 'gdal_translate -a_srs EPSG:32616 -of SAGA "{}" "{}" -a_nodata {}'.format(
-                saga_path, final_saga_path, nodata
-            )
-            print (cmd2)
-            call(cmd2, shell=True)
-
-            if result == 0:
-                # print('FAILED TO CREATE FILE!!!!')
-                # else:
-                tiffs2.append(final_saga_path)
-        # print result, tif_path
-        delete_saga_files(saga_path)
+        if tif_path and os.path.isfile(tif_path):
+            tiffs2.append(tif_path)
     return tiffs2
 
 
