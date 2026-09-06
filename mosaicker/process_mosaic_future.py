@@ -22,9 +22,9 @@ import glob
 import os, random
 import subprocess
 
-from PyQt5.QtCore import QObject, QVariant, pyqtSignal
+from qgis.PyQt.QtCore import QObject, QVariant, pyqtSignal
 
-from PyQt5.QtWidgets import QApplication, QLabel, QProgressDialog
+from qgis.PyQt.QtWidgets import QApplication, QLabel, QProgressDialog
 import shutil
 import re
 from collections import OrderedDict, defaultdict, Counter
