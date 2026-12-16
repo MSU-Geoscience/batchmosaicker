@@ -9,6 +9,21 @@ import os
 import subprocess
 
 
+def aligned_path(tif_file, output_suffix='_aligned.tif'):
+    """
+    Path of the aligned copy of a raster. Never returns the input path, so the
+    source file cannot be overwritten or cleaned up as a temporary file.
+    """
+    folder, name = os.path.split(tif_file)
+    if name.endswith('.tif'):
+        name = name[:-4] + output_suffix
+    elif '_rf' in name:
+        name = name.replace('_rf', output_suffix)
+    else:
+        name = name + output_suffix
+    return os.path.join(folder, name)
+
+
 def align_rasters(rasters, output_suffix):
     command = ["gdalbuildvrt", "-te"]
 
@@ -20,10 +35,8 @@ def align_rasters(rasters, output_suffix):
         if tif_file is None:
             return False
         if tif_file.endswith('.tif'):
-            ext = '.tif'
             vrt_file = tif_file.replace('.tif', '.vrt')
         else:
-            ext = '_rf'
             vrt_file = '{}.vrt'.format(tif_file)
 
         if adfGeoTransform is not None:
@@ -39,7 +52,7 @@ def align_rasters(rasters, output_suffix):
                 subprocess.call(command + [str(dfGeoXUL), str(dfGeoYLR), str(dfGeoXLR),
                                            str(dfGeoYUL), "-q", "-tr", xres, yres,
                                            vrt_file, tif_file])
-            output_file = tif_file.replace(ext, output_suffix)
+            output_file = aligned_path(tif_file, output_suffix)
             cmd = 'gdal_translate -q "{}" "{}"'.format(vrt_file, output_file)
             subprocess.call(cmd, shell=True)
             # print(cmd)
