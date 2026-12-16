@@ -38,7 +38,7 @@ import numpy as np
 
 from osgeo import gdal_array, ogr
 import os
-from ..uas.pixel_calculator import align_rasters
+from ..uas.pixel_calculator import align_rasters, aligned_path
 
 SOURCE_NODATA = '0'
 DESTINATION_NODATA = '0'
@@ -420,7 +420,7 @@ def create_raster_polygon(input_tif, tif_boundary):
     :return: Merged output shapefile path.
     :rtype: String
     """
-    cmd = 'gdal_polygonize.py "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
+    cmd = 'gdal_polygonize "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
         input_tif, tif_boundary
     )
     call(cmd, shell=True)
@@ -539,7 +539,7 @@ def get_intersecting_geom_area(shp1, shp2):
 
 def flatten_raster(input_raster, min_value, new_value, nodata):
     output_tif = input_raster.replace('.tif', '_flat.tif')
-    cmd = 'gdal_calc.py -A {} --outfile={} --quiet --calc="{}*(A>{})" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A {} --outfile={} --quiet --calc="{}*(A>{})" --NoDataValue={}'.format(
         input_raster, output_tif, new_value, min_value, nodata
     )
     call(cmd, shell=True)
@@ -555,12 +555,8 @@ def raster_intersection(next_tif, glint_tif):
         # print('No glint found', result)
         clean_temp_files(temp_files)
         return None, None
-    if next_tif.endswith('.tif'):
-        ext = '.tif'
-    else:
-        ext = '_rf'
     glint_tif_large = glint_tif.replace('.tif', '_aligned.tif')
-    next_tif_large = next_tif.replace(ext, '_aligned.tif')
+    next_tif_large = aligned_path(next_tif)
     temp_files.extend([glint_tif_large, next_tif_large])
     try:
         img1 = gdal_array.LoadFile(glint_tif_large)
@@ -710,7 +706,7 @@ def calc_glint_overlap(current_glint, next_image, nodata):
     fl_glint = flatten_raster(current_glint, 0, 1, nodata)
     fl_next_image = flatten_raster(next_image, 0, 1, nodata)
     output_tif = fl_glint.replace('.tif', '_comb.tif')
-    cmd = 'gdal_calc.py -A {} -B {} --outfile={} --calc="A+B" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A {} -B {} --outfile={} --calc="A+B" --NoDataValue={}'.format(
         fl_glint, fl_next_image, output_tif, nodata
     )
     call(cmd, shell=True)
@@ -763,10 +759,12 @@ def order_files2(input_tif, next_tif, params=None):
     # print('Unintersect_count Intersection  ', unintersect_count, intersection_count)
     if intersection_count is None:
         order = None, None
-    # keep increasing order as most of the sun glint is hidden with the overlap
-    elif intersection_count < unintersect_count:
+    # keep increasing order (next_tif last/on top) so the overlap is covered
+    # by next_tif when most of input_tif's glint sits inside that overlap
+    elif intersection_count > unintersect_count:
         order = [input_tif, next_tif]
-    # use decreasing order as most of the sun glint is hidden with reverse order
+    # most of input_tif's glint is outside the overlap (i.e. it's already
+    # clean there), so let input_tif win the overlap instead
     else:
         order = [next_tif, input_tif]
     # print(order)
@@ -818,10 +816,12 @@ def order_files2(input_tif, next_tif, params=None):
 #
 #     if intersect_area is None:
 #         order = None, None
-#     # keep increasing order as most of the sun glint is hidden with the overlap
-#     elif intersect_area < unintersect_area:
+#     # keep increasing order (next_tif last/on top) so the overlap is covered
+#     # by next_tif when most of input_tif's glint sits inside that overlap
+#     elif intersect_area > unintersect_area:
 #         order = [input_tif, next_tif]
-#     # use decreasing order as most of the sun glint is hidden with reverse order
+#     # most of input_tif's glint is outside the overlap (i.e. it's already
+#     # clean there), so let input_tif win the overlap instead
 #     else:
 #         order = [next_tif, input_tif]
 #
@@ -882,7 +882,7 @@ def sun_glint_correction(img, nodata=-9999):
 
     equation = 'A - {}'.format(glint_factor)
     glint_tif_corr = glint_tif.replace('.tif', '_corr.tif')
-    cmd = 'gdal_calc.py -A "{}" --outfile="{}" --calc="{}" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A "{}" --outfile="{}" --calc="{}" --NoDataValue={}'.format(
         glint_tif, glint_tif_corr, equation, nodata
     )
 
@@ -935,7 +935,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     final_gl_tif = glint_tif.replace('_gl', '_fi_gl')
     # print ('Glint_min_value ', glint_min_value)  # , glint_min_value0
     if not os.path.isfile(final_gl_tif):
-        cmd = 'gdal_calc.py -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
+        cmd = 'gdal_calc -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
             img, glint_tif, operator, glint_min_value, nodata
         )
         call(cmd, shell=True)
@@ -950,7 +950,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
 
     # if buffer:
     #     tif_boundary =  final_gl_tif.replace('.tif', '.shp')
-    #     cmd = 'gdal_polygonize.py "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
+    #     cmd = 'gdal_polygonize "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
     #         final_gl_tif, tif_boundary
     #     )
     #     call(cmd, shell=True)
@@ -1549,8 +1549,8 @@ def order_sub_grouped_list_of_files(output_tiffs, params=None):
                                     file_order[band].append(tif)
                                 else:
                                     # print file_order[band], order
-                                    if order[0] in file_order[band]:
-                                        next_file_idx = file_order[band].index(order[0])
+                                    if order[1] in file_order[band]:
+                                        next_file_idx = file_order[band].index(order[1])
 
                                         file_order[band].insert(next_file_idx, tif)
                                     else:
@@ -2137,7 +2137,7 @@ def convert_tiffs_to_sdat(tiffs):
         else:
             # final_saga_path = saga_path.replace('_.sdat', '.sdat')
             #TODO get crs from input or put it as parameter of the GUI
-            cmd =  'gdal_calc.py -A "{}" --outfile="{}" --calc="A*(A>0)" --NoDataValue={}'.format(
+            cmd =  'gdal_calc -A "{}" --outfile="{}" --calc="A*(A>0)" --NoDataValue={}'.format(
                 tif_path, saga_path, DESTINATION_NODATA
             )
             # print (cmd)

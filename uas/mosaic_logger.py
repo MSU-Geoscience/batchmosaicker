@@ -32,21 +32,22 @@ def setup_logger(log_folder=None):
     log_file = os.path.join(log_folder, f'mosaic_{timestamp}.log')
     file_handler = logging.FileHandler(log_file)
     file_handler.setLevel(logging.DEBUG)
-    
-    # Create console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    
+
     # Create formatter
     formatter = logging.Formatter(
         '%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s'
     )
     file_handler.setFormatter(formatter)
-    console_handler.setFormatter(formatter)
-    
+
     # Add handlers
+    # Note: intentionally no console/stream handler here. QGIS's embedded
+    # Python console periodically replaces its stdout/stderr proxy, which
+    # leaves a StreamHandler created here holding a stale reference whose
+    # .stream goes None mid-run, breaking every subsequent log call with a
+    # "Logging error" from inside the logging module itself. Progress is
+    # already surfaced via the GUI log tab and plain print() calls, so file
+    # logging alone is sufficient here.
     logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
     
     logger.info(f"Logger initialized. Log file: {log_file}")
     

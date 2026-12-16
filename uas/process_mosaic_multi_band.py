@@ -37,7 +37,7 @@ def remove_black_frame(input_path):
     tifs = glob(input_path + '/*.tif')
     for input_tif in tifs:
         output_tif_path = os.path.join(output_path, os.path.basename(input_tif))
-        calc = 'gdal_calc.py -A "{}" --outfile="{}" ' \
+        calc = 'gdal_calc -A "{}" --outfile="{}" ' \
                '--calc="A*(A>0.00999)" --overwrite --NoDataValue=0'.format(
             input_tif, output_tif_path
         )

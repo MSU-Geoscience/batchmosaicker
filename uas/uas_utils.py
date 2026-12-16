@@ -9,7 +9,7 @@ import numpy as np
 
 from osgeo import gdal, gdal_array, ogr
 import os
-from .pixel_calculator import align_rasters
+from .pixel_calculator import align_rasters, aligned_path
 from .hyperspectral_detector import (
     detect_flight_folder_pattern,
     find_hyperspectral_files,
@@ -17,7 +17,9 @@ from .hyperspectral_detector import (
     get_hyperspectral_files_in_folder,
     get_files_for_processing,
     is_hyperspectral_file,
-    analyze_hyperspectral_structure
+    analyze_hyperspectral_structure,
+    has_rf_marker,
+    strip_raster_ext
 )
 from .mosaic_logger import get_logger
 
@@ -201,7 +203,7 @@ def create_raster_polygon(input_tif, tif_boundary):
     :return: Merged output shapefile path.
     :rtype: String
     """
-    cmd = 'gdal_polygonize.py "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
+    cmd = 'gdal_polygonize "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
         input_tif, tif_boundary
     )
     call(cmd, shell=True)
@@ -319,7 +321,7 @@ def get_intersecting_geom_area(shp1, shp2):
 
 def flatten_raster(input_raster, min_value, new_value, nodata):
     output_tif = input_raster.replace('.tif', '_flat.tif')
-    cmd = 'gdal_calc.py -A {} --outfile={} --quiet --calc="{}*(A>{})" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A {} --outfile={} --quiet --calc="{}*(A>{})" --NoDataValue={}'.format(
         input_raster, output_tif, new_value, min_value, nodata
     )
     call(cmd, shell=True)
@@ -341,7 +343,7 @@ def raster_intersection(next_tif, glint_tif):
         clean_temp_files(temp_files)
         return None, None
     glint_tif_large = glint_tif.replace('.tif', '_aligned.tif')
-    next_tif_large = next_tif.replace('.tif', '_aligned.tif')
+    next_tif_large = aligned_path(next_tif)
     temp_files.extend([glint_tif_large, next_tif_large])
     try:
         img1 = gdal_array.LoadFile(glint_tif_large)
@@ -489,7 +491,7 @@ def calc_glint_overlap(current_glint, next_image, nodata):
     fl_glint = flatten_raster(current_glint, 0, 1, nodata)
     fl_next_image = flatten_raster(next_image, 0, 1, nodata)
     output_tif = fl_glint.replace('.tif', '_comb.tif')
-    cmd = 'gdal_calc.py -A {} -B {} --outfile={} --calc="A+B" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A {} -B {} --outfile={} --calc="A+B" --NoDataValue={}'.format(
         fl_glint, fl_next_image, output_tif, nodata
     )
     call(cmd, shell=True)
@@ -536,10 +538,12 @@ def order_files2(input_tif, next_tif, nodata=-99999, params=None):
     # print unintersect_count, intersection_count
     if intersection_count is None:
         order = None, None
-    # keep increasing order as most of the sun glint is hidden with the overlap
-    elif intersection_count < unintersect_count:
+    # keep increasing order (next_tif last/on top) so the overlap is covered
+    # by next_tif when most of input_tif's glint sits inside that overlap
+    elif intersection_count > unintersect_count:
         order = [input_tif, next_tif]
-    # use decreasing order as most of the sun glint is hidden with reverse order
+    # most of input_tif's glint is outside the overlap (i.e. it's already
+    # clean there), so let input_tif win the overlap instead
     else:
         order = [next_tif, input_tif]
 
@@ -603,10 +607,12 @@ def order_files(input_tif, next_tif, nodata=-99999):
 
     if intersect_area is None:
         order = None, None
-    # keep increasing order as most of the sun glint is hidden with the overlap
-    elif intersect_area < unintersect_area:
+    # keep increasing order (next_tif last/on top) so the overlap is covered
+    # by next_tif when most of input_tif's glint sits inside that overlap
+    elif intersect_area > unintersect_area:
         order = [input_tif, next_tif]
-    # use decreasing order as most of the sun glint is hidden with reverse order
+    # most of input_tif's glint is outside the overlap (i.e. it's already
+    # clean there), so let input_tif win the overlap instead
     else:
         order = [next_tif, input_tif]
 
@@ -650,7 +656,7 @@ def sun_glint_correction(img, nodata=-9999):
 
     equation = 'A - {}'.format(glint_factor)
     glint_tif_corr = glint_tif.replace('.tif', '_corr.tif')
-    cmd = 'gdal_calc.py -A "{}" --outfile="{}" --calc="{}" --NoDataValue={}'.format(
+    cmd = 'gdal_calc -A "{}" --outfile="{}" --calc="{}" --NoDataValue={}'.format(
         glint_tif, glint_tif_corr, equation, nodata
     )
 
@@ -698,7 +704,7 @@ def process_for_glint(operator, img, nodata, operation='gl', params=None):
     final_gl_tif = glint_tif.replace('_gl', '_fi_gl')
     # print ('Glint_min_value ', glint_min_value)  # , glint_min_value0
     if not os.path.isfile(final_gl_tif):
-        cmd = 'gdal_calc.py -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
+        cmd = 'gdal_calc -A "{}" --quiet --outfile="{}" --calc="A*(A{}{})" --NoDataValue=0'.format(
             img, glint_tif, operator, glint_min_value, nodata
         )
         call(cmd, shell=True)
@@ -775,7 +781,7 @@ def prepare_output(output_tifs, band_id):
     return output_path, name
 
 
-def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
+def mosaic_files(tiffs, output_path, output_name, band_number, params=None, is_hyperspectral=None):
     """
     Mosaic list of files.
     :param tiffs: The list of tif files.
@@ -786,6 +792,12 @@ def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
     :type output_name: String
     :param band_number: The band number
     :type band_number: Integer
+    :param is_hyperspectral: If the caller already knows these are hyperspectral
+        files (e.g. mission-level mosaicking of flight-level *_v6.tif outputs,
+        which no longer carry the _rf marker), pass it explicitly here instead
+        of relying on the filename-based guess below - True always routes to
+        the fast GDAL merge path rather than the SAGA path.
+    :type is_hyperspectral: Boolean or None
     :return:
     :rtype:
     """
@@ -872,9 +884,14 @@ def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
                     file.write(tiffs[0])
                 return None
     
-    # Check if these are hyperspectral files (no .tif extension)
-    is_hyperspectral = not tiffs[0].endswith('.tif') and not os.path.splitext(tiffs[0])[1]
-    
+    # Check if these are hyperspectral files: either raw ENVI format (no
+    # .tif/.tiff extension) or a GeoTIFF still carrying the _rf (reflectance)
+    # marker, possibly with further suffixes from later pipeline stages
+    # (e.g. "Flight1_FL1_rf_bands.tif")
+    if is_hyperspectral is None:
+        first_name = os.path.basename(tiffs[0])
+        is_hyperspectral = not first_name.lower().endswith(('.tif', '.tiff')) or has_rf_marker(strip_raster_ext(first_name))
+
     if is_hyperspectral:
         # Use GDAL merge for hyperspectral files (much faster than SAGA for 180-band data)
         logger.info(f"[mosaic_files] Using GDAL merge for {len(tiffs)} hyperspectral files")
@@ -892,8 +909,25 @@ def mosaic_files(tiffs, output_path, output_name, band_number, params=None):
         temp_list = os.path.join(output_path, f'temp_merge_list_{name}_{band_number}.txt')
         with open(temp_list, 'w') as f:
             f.write('\n'.join(tiffs))
-        
-        cmd = f'gdal_merge.py -o "{moz_tif_path}" -n -99999 -a_nodata -99999 --optfile "{temp_list}"'
+
+        # Detect the actual no-data value used by the source rasters instead of
+        # assuming one. Orthorectified hyperspectral swaths fill the area outside
+        # the sensor footprint with 0, and if -n doesn't match that fill value,
+        # gdal_merge treats it as real data and paints it over valid pixels from
+        # overlapping/underlying files, leaving holes in the mosaic.
+        src_nodata = 0
+        try:
+            first_ds = gdal.Open(tiffs[0])
+            if first_ds is not None:
+                band_nodata = first_ds.GetRasterBand(1).GetNoDataValue()
+                if band_nodata is not None:
+                    src_nodata = band_nodata
+                first_ds = None
+        except Exception as e:
+            logger.warning(f"[mosaic_files] Could not read source NoData value, defaulting to 0: {e}")
+        logger.debug(f"[mosaic_files] Using NoData value {src_nodata} for gdal_merge")
+
+        cmd = f'gdal_merge -o "{moz_tif_path}" -n {src_nodata} -a_nodata {src_nodata} --optfile "{temp_list}"'
         logger.info(f"[mosaic_files] Running command: {cmd}")
         result = call(cmd, shell=True)
         logger.info(f"[mosaic_files] GDAL merge result code: {result}")
@@ -1253,8 +1287,8 @@ def order_list_of_files(output_tiffs, params=None):
                                     file_order[band].append(tif)
                                 else:
                                     # print file_order[band], order
-                                    if order[0] in file_order[band]:
-                                        next_file_idx = file_order[band].index(order[0])
+                                    if order[1] in file_order[band]:
+                                        next_file_idx = file_order[band].index(order[1])
 
                                         file_order[band].insert(next_file_idx, tif)
                                     else:
@@ -1843,51 +1877,117 @@ def order_hyperspectral_folder(folder_path, min_size_gb=0.01, params=None):
     return ordered_files
 
 
+def _hyper_vrt_path(tif_file):
+    """VRT path that align_rasters creates next to a raster."""
+    if tif_file.endswith('.tif'):
+        return tif_file.replace('.tif', '.vrt')
+    return '{}.vrt'.format(tif_file)
+
+
+def _read_band1(path):
+    ds = gdal.Open(path)
+    if ds is None:
+        return None
+    arr = ds.GetRasterBand(1).ReadAsArray()
+    ds = None
+    return arr
+
+
+def raster_intersection_hyperspectral(cur_tif, next_tif, curr_glint_tif, next_glint_tif):
+    """
+    Count the glint pixels of both flight lines inside their shared overlap
+    (same comparison as raster_intersection2 in process_mosaic.py, band 1 only).
+    :return: (curr_glint_count, next_glint_count), or (None, None) on failure
+    """
+    inputs = [cur_tif, next_tif, curr_glint_tif, next_glint_tif]
+    if any(p is None for p in inputs):
+        return None, None
+    vrts = [_hyper_vrt_path(p) for p in inputs]
+    aligned = [aligned_path(p) for p in inputs]
+    # align_rasters reuses an existing .vrt, so remove any left from an earlier
+    # pair; all four rasters are then aligned to cur_tif for this pair
+    clean_temp_files(vrts + aligned)
+    try:
+        if not align_rasters(inputs, '_aligned.tif'):
+            return None, None
+        cur, nxt, cur_gl, nxt_gl = [_read_band1(p) for p in aligned]
+        if any(a is None for a in (cur, nxt, cur_gl, nxt_gl)):
+            return None, None
+        cur_in = np.isfinite(cur) & (cur > 0)          # footprint of the current line
+        nxt_in = np.isfinite(nxt) & (nxt > 0)          # footprint of the next line
+        cur_g = np.isfinite(cur_gl) & (cur_gl > 0)     # glint of the current line
+        nxt_g = np.isfinite(nxt_gl) & (nxt_gl > 0)     # glint of the next line
+        curr_glint_count = int((cur_g & nxt_in).sum())  # current glint inside the overlap
+        next_glint_count = int((nxt_g & cur_in).sum())  # next glint inside the overlap
+        return curr_glint_count, next_glint_count
+    except Exception as ex:
+        logger.error(f'[raster_intersection_hyperspectral] {ex}')
+        return None, None
+    finally:
+        clean_temp_files(aligned + vrts)
+
+
+def order_files_hyperspectral(input_tif, next_tif, nodata=-99999, params=None):
+    """
+    Order two overlapping flight lines by the glint each has inside their shared
+    overlap. The line with less glint there is placed last (on top).
+    :return: [bottom, top], or (None, None) when the comparison failed
+    """
+    curr_glint_tif = process_for_glint('>', input_tif, nodata, 'gl', params=params)
+    next_glint_tif = process_for_glint('>', next_tif, nodata, 'gl', params=params)
+    try:
+        curr_glint_count, next_glint_count = raster_intersection_hyperspectral(
+            input_tif, next_tif, curr_glint_tif, next_glint_tif
+        )
+    finally:
+        temp_files = []
+        for glint_tif in (curr_glint_tif, next_glint_tif):
+            if glint_tif is not None:
+                temp_files.extend([glint_tif, glint_tif.replace('.tif', '.tif.aux.xml')])
+        clean_temp_files(temp_files)
+
+    logger.info(f'[order_files_hyperspectral] glint in overlap: '
+                f'{os.path.basename(input_tif)}={curr_glint_count}, '
+                f'{os.path.basename(next_tif)}={next_glint_count}')
+    if curr_glint_count is None or next_glint_count is None:
+        return None, None
+    if curr_glint_count > next_glint_count:
+        return [input_tif, next_tif]      # current is glintier -> next on top
+    return [next_tif, input_tif]          # next is glintier (or equal) -> current on top
+
+
 def order_list_of_files_hyperspectral(files, fl_number, params=None):
     """
-    Order hyperspectral files to minimize sun glint artifacts
-    :param files: List of file paths
+    Order hyperspectral flight lines to minimize sun glint in the overlaps.
+    Lines are compared along the flight path (FL1 vs FL2, then FL2 vs FL3, ...).
+    For each pair, the line with less glint inside their shared overlap is
+    placed directly above the other.
+    :param files: List of file paths in flight-path order
     :type files: List
     :param fl_number: Flight line number
     :type fl_number: String
     :param params: Processing parameters
     :type params: Object
-    :return: Ordered list of files
+    :return: Ordered list of files (first = bottom, last = top)
     :rtype: List
     """
     if len(files) <= 1:
         return files
-    
-    ordered = []
-    remaining = files.copy()
-    
-    # Start with first file
-    ordered.append(remaining.pop(0))
-    
-    # Order remaining files
-    while remaining:
-        current = ordered[-1]
-        next_file = remaining[0]
-        
-        if params is not None:
-            # Use existing ordering logic based on sun glint
-            order = order_files2(current, next_file, params=params)
-            
-            if order and None not in order:
-                if order[0] == next_file:
-                    # Reverse order needed
-                    ordered.insert(len(ordered)-1, next_file)
-                else:
-                    ordered.append(next_file)
-            else:
-                # No glint detected, use sequential order
-                ordered.append(next_file)
-        else:
-            # Simple sequential ordering
+
+    ordered = [files[0]]
+    for k in range(1, len(files)):
+        prev_file = files[k - 1]
+        next_file = files[k]
+        if params is None:
             ordered.append(next_file)
-        
-        remaining.pop(0)
-    
+            continue
+        order = order_files_hyperspectral(prev_file, next_file, params=params)
+        i = ordered.index(prev_file)
+        if order and None not in order and order[0] == next_file:
+            ordered.insert(i, next_file)        # prev has less glint -> next directly below prev
+        else:
+            ordered.insert(i + 1, next_file)    # next has less glint (or no result) -> directly above prev
+
     return ordered
 
 

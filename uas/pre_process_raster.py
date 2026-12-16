@@ -142,7 +142,7 @@ def create_raster_polygon(input_tif, tif_boundary):
     :return: Merged output shapefile path.
     :rtype: String
     """
-    cmd = 'gdal_polygonize.py "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
+    cmd = 'gdal_polygonize "{}" "{}" -8 -b 1 -f "ESRI Shapefile" None DN'.format(
         input_tif, tif_boundary
     )
     call(cmd, shell=True)

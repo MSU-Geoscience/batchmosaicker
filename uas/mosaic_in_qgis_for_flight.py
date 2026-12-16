@@ -53,7 +53,7 @@ for idx, band in output_tifs.items():
     tifs = '" "'.join(band)
     moz_path = os.path.join(output_path, '{}_{}.tif'.format(name, idx) )
     # print idx
-    cmd = 'gdal_merge.py -a_nodata -0 -ot Float32 -o ' \
+    cmd = 'gdal_merge -a_nodata -0 -ot Float32 -o ' \
           '"{}" -of GTiff ' \
           '"{}" '.format(moz_path, tifs)
     call(cmd, shell=True)

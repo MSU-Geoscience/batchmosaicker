@@ -10,6 +10,41 @@ from .mosaic_logger import get_logger
 
 logger = get_logger()
 
+RASTER_EXTENSIONS = ('.tif', '.tiff')
+
+
+def strip_raster_ext(filename):
+    """
+    Strip a trailing .tif/.tiff extension (case-insensitive) so flight-name
+    patterns match regardless of whether the file is a raw ENVI file (no
+    extension) or a GeoTIFF.
+    :param filename: The file name (not full path)
+    :type filename: String
+    :return: The file name with any raster extension removed
+    :rtype: String
+    """
+    for ext in RASTER_EXTENSIONS:
+        if filename.lower().endswith(ext):
+            return filename[:-len(ext)]
+    return filename
+
+
+RF_SUFFIX_PATTERN = re.compile(r'_rf(_.+)?$', re.IGNORECASE)
+
+
+def has_rf_marker(match_name):
+    """
+    True if an (extension-stripped) name carries the _rf (reflectance)
+    marker, either as a bare suffix (Flight1_FL1_rf) or followed by further
+    descriptive segments added by later pipeline stages
+    (Flight1_FL1_rf_bands).
+    :param match_name: The file name with any raster extension already stripped
+    :type match_name: String
+    :return: True if the name ends with an _rf marker
+    :rtype: Boolean
+    """
+    return bool(RF_SUFFIX_PATTERN.search(match_name))
+
 
 def get_file_size_gb(filepath):
     """
@@ -46,45 +81,66 @@ def is_hyperspectral_file(filepath, min_size_gb=0.01):
     excluded_extensions = [
         '.txt', '.md', '.log', '.csv', '.xml', '.json',
         '.hdr', '.aux.xml', '.yaml', '.yml', '.ini',
-        '.pdf', '.doc', '.docx', '.xls', '.xlsx'
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.vrt'
     ]
-    
+
     for ext in excluded_extensions:
         if filename.lower().endswith(ext):
             logger.debug(f"Excluded by extension {ext}: {filename}")
             return False
-    
+
+    match_name = strip_raster_ext(filename)
+
+    # Exclude intermediate/derived rasters produced by the sun-glint ordering
+    # pipeline itself (glint masks, aligned/flattened/corrected copies). These
+    # are transient by-products, not source captures, but they carry the same
+    # _rf marker as their source file (e.g. "Flight1_FL1_rf_bands_gl.tif") and
+    # can linger on disk if a previous run was interrupted before cleanup -
+    # without this check they'd get re-ordered/re-mosaicked as if they were
+    # real flight files.
+    intermediate_suffixes = ('_gl', '_non_gl', '_aligned', '_flat', '_comb', '_corr')
+    if match_name.endswith(intermediate_suffixes):
+        logger.debug(f"Excluded intermediate/derived file: {filename}")
+        return False
+
     # Check size
     size_gb = get_file_size_gb(filepath)
     if size_gb < min_size_gb:
         logger.debug(f"File too small ({size_gb:.3f} GB < {min_size_gb} GB): {filename}")
         return False
-    
+
     # Log warning for very large files (but don't skip)
     if size_gb > 50.0:
         logger.warning(f"Processing very large file ({size_gb:.3f} GB): {filename} - ensure sufficient RAM (128GB+ recommended)")
-    
-    # Check patterns
+
+    if has_rf_marker(match_name):
+        logger.debug(f"Matched _rf marker: {filename} ({size_gb:.3f} GB)")
+        return True
+
+    # Check patterns. Every pattern tolerates an optional trailing "_<suffix>"
+    # (e.g. "_bands") since later pipeline stages (band extraction/selection)
+    # append one, the same way has_rf_marker already tolerates it for _rf.
     patterns = [
-        r'.*_rf$',                    # Files ending with _rf
-        r'^FL\d+$',                   # FL1, FL2, FL3, etc.
-        r'^Flight\d+_FL\d+$',         # Flight1_FL1, etc.
-        r'^(North|South|East|West)_FL$',  # Direction_FL
+        r'^FL\d+(_.+)?$',                   # FL1, FL2, FL3, etc.
+        r'^Flight\d+_FL\d+(_.+)?$',         # Flight1_FL1, etc.
+        r'^(North|South|East|West)_FL(_.+)?$',  # Direction_FL, Direction_FL_bands, etc.
         r'.*Full_Flight.*',           # Full_Flight files
         r'.*flightPath\d+.*',         # flightPath files
         r'.*fligthPath\d+.*',         # fligthPath files (typo in dataset)
-        r'^Box\d+_FL\d+$',            # Box5_FL1, Box1_FL2, etc.
-        r'^Box\d+_\d+_FL\d+$',        # Box2_01_FL1, Box5_3_FL2, etc.
-        r'^Flight\d+[a-zA-Z]?_F\d+$', # Flight10_F1, Flight8b_F2 (not FL)
-        r'^\d+[A-Z]?_FL\d+$',         # 9B_FL1, 12_FL2, etc.
-        r'^F\d+_FL\d+$',              # F8_FL1, F10_FL2, etc.
+        r'^Box\d+_FL\d+(_.+)?$',            # Box5_FL1, Box1_FL2, etc.
+        r'^Box\d+_\d+_FL\d+(_.+)?$',        # Box2_01_FL1, Box5_3_FL2, etc.
+        r'^Flight\d+[a-zA-Z]?_F\d+(_.+)?$', # Flight10_F1, Flight8b_F2 (not FL)
+        r'^\d+[A-Z]?_FL\d+(_.+)?$',         # 9B_FL1, 12_FL2, etc.
+        r'^F\d+_FL\d+(_.+)?$',              # F8_FL1, F10_FL2, etc.
+        r'.*_FL\d+(_.+)?$',                 # Generic fallback: anything ending in _FL<number>
+        r'^Flight_?\d+[a-zA-Z]?_[A-Za-z]+(_.+)?$',  # Named (non-FL-numbered) segment, e.g. Flight_12_N
     ]
     
     for pattern in patterns:
-        if re.match(pattern, filename, re.IGNORECASE):
+        if re.match(pattern, match_name, re.IGNORECASE):
             logger.debug(f"Matched pattern '{pattern}': {filename} ({size_gb:.3f} GB)")
             return True
-    
+
     logger.debug(f"No pattern match: {filename}")
     return False
 
@@ -178,6 +234,7 @@ def find_hyperspectral_files(directory, min_size_gb=0.01, recursive=True):
         'flight_f': [],           # Flight{N}_F{N} pattern (not FL)
         'id_fl': [],              # {ID}_FL{N} pattern
         'f_fl': [],               # F{N}_FL{N} pattern
+        'fl_generic': [],         # Generic fallback: anything ending in _FL{N}
     }
     
     if recursive:
@@ -202,28 +259,31 @@ def find_hyperspectral_files(directory, min_size_gb=0.01, recursive=True):
             }
             
             # Categorize by pattern (order matters - check specific patterns first)
-            if filename.endswith('_rf'):
+            match_name = strip_raster_ext(filename)
+            if has_rf_marker(match_name):
                 files_by_pattern['rf_files'].append(file_info)
-            elif 'Full_Flight' in filename or 'full_flight' in filename.lower():
+            elif 'Full_Flight' in match_name or 'full_flight' in match_name.lower():
                 files_by_pattern['full_flight'].append(file_info)
-            elif re.match(r'^Box\d+_\d+_FL\d+$', filename):
+            elif re.match(r'^Box\d+_\d+_FL\d+(_.+)?$', match_name):
                 files_by_pattern['box_seq_fl'].append(file_info)
-            elif re.match(r'^Box\d+_FL\d+$', filename):
+            elif re.match(r'^Box\d+_FL\d+(_.+)?$', match_name):
                 files_by_pattern['box_fl'].append(file_info)
-            elif re.match(r'^Flight\d+[a-zA-Z]?_F\d+$', filename):
+            elif re.match(r'^Flight\d+[a-zA-Z]?_F\d+(_.+)?$', match_name):
                 files_by_pattern['flight_f'].append(file_info)
-            elif re.match(r'^Flight\d+_FL\d+$', filename):
+            elif re.match(r'^Flight\d+_FL\d+(_.+)?$', match_name):
                 files_by_pattern['flight_fl'].append(file_info)
-            elif re.match(r'^F\d+_FL\d+$', filename):
+            elif re.match(r'^F\d+_FL\d+(_.+)?$', match_name):
                 files_by_pattern['f_fl'].append(file_info)
-            elif re.match(r'^\d+[A-Z]?_FL\d+$', filename):
+            elif re.match(r'^\d+[A-Z]?_FL\d+(_.+)?$', match_name):
                 files_by_pattern['id_fl'].append(file_info)
-            elif re.match(r'^FL\d+$', filename):
+            elif re.match(r'^FL\d+(_.+)?$', match_name):
                 files_by_pattern['fl_numbered'].append(file_info)
-            elif re.match(r'^(North|South|East|West)_FL$', filename):
+            elif re.match(r'^(North|South|East|West)_FL(_.+)?$', match_name):
                 files_by_pattern['direction_fl'].append(file_info)
-            elif re.match(r'.*flightPath\d+.*', filename, re.IGNORECASE):
+            elif re.match(r'.*flightPath\d+.*', match_name, re.IGNORECASE):
                 files_by_pattern['flight_path'].append(file_info)
+            elif re.match(r'.*_FL\d+(_.+)?$', match_name, re.IGNORECASE):
+                files_by_pattern['fl_generic'].append(file_info)
     
     return files_by_pattern
 
@@ -320,13 +380,17 @@ def get_files_for_processing(folder_path, min_size_gb=0.01):
     Returns files grouped by flight line (FL number)
     
     Priority System:
+    0. If .tif/.tiff files exist, use ONLY those - other formats (e.g. raw
+       ENVI files with no extension) in the same folder are ignored
     1. If _rf files exist, use ONLY _rf files
     2. Else if Full_Flight files exist, use ONLY Full_Flight files
     3. Else use FL-numbered files
-    
-    Exclusions:
-    - Directional files (East_FL, North_FL, South_FL, West_FL) are excluded
-    
+
+    Note:
+    - Directional files (East_FL, North_FL, South_FL, West_FL) are treated as
+      tiles of a single flight and grouped together ('unified') so they get
+      mosaicked into one output rather than left as separate images.
+
     :param folder_path: Flight folder path
     :type folder_path: String
     :param min_size_gb: Minimum size in GB
@@ -335,35 +399,33 @@ def get_files_for_processing(folder_path, min_size_gb=0.01):
     :rtype: OrderedDict
     """
     files = get_hyperspectral_files_in_folder(folder_path, min_size_gb)
-    
-    # Filter out directional files (these are pre-mosaicked outputs)
-    directional_pattern = re.compile(r'^(North|South|East|West)_FL$', re.IGNORECASE)
-    filtered_files = []
-    
-    for filepath in files:
-        filename = os.path.basename(filepath)
-        if directional_pattern.match(filename):
-            logger.info(f"[get_files_for_processing] Excluding directional file: {filename}")
-        else:
-            filtered_files.append(filepath)
-    
-    files = filtered_files
-    
+
+    # Prefer .tif files when present; only fall back to other formats (e.g.
+    # raw ENVI files with no extension) when the folder has no .tif files.
+    tif_files = [f for f in files if f.lower().endswith(RASTER_EXTENSIONS)]
+    if tif_files:
+        logger.info(
+            f"[get_files_for_processing] {len(tif_files)} .tif file(s) found; "
+            f"ignoring {len(files) - len(tif_files)} non-tif file(s)"
+        )
+        files = tif_files
+
     # Categorize files by type
     full_flight_rf_files = []  # Priority 1: Full flight with _rf processing
     rf_files = []              # Priority 2: Other _rf files
     full_flight_files = []     # Priority 3: Full flight without _rf
     fl_files = []              # Priority 4: FL-numbered segments
-    
+
     for filepath in files:
         filename = os.path.basename(filepath)
-        
-        # Check if file has "full" (any case) AND ends with _rf
-        if ('full' in filename.lower() or 'Full_Flight' in filename) and filename.endswith('_rf'):
+        match_name = strip_raster_ext(filename)
+
+        # Check if file has "full" (any case) AND has the _rf marker
+        if ('full' in match_name.lower() or 'Full_Flight' in match_name) and has_rf_marker(match_name):
             full_flight_rf_files.append(filepath)
-        elif filename.endswith('_rf'):
+        elif has_rf_marker(match_name):
             rf_files.append(filepath)
-        elif 'Full_Flight' in filename or 'full_flight' in filename.lower():
+        elif 'Full_Flight' in match_name or 'full_flight' in match_name.lower():
             full_flight_files.append(filepath)
         else:
             fl_files.append(filepath)
@@ -406,56 +468,63 @@ def get_files_for_processing(folder_path, min_size_gb=0.01):
     
     for filepath in files_to_process:
         filename = os.path.basename(filepath)
-        
+        match_name = strip_raster_ext(filename)
+
         # Extract FL number from various patterns
         fl_number = None
-        
-        # Pattern: Box2_01_FL3 -> FL3
-        match = re.match(r'^Box\d+_\d+_FL(\d+)$', filename)
+
+        # Pattern: Box2_01_FL3 -> FL3 (tolerates a trailing "_bands"-style suffix)
+        match = re.match(r'^Box\d+_\d+_FL(\d+)(_.+)?$', match_name)
         if match:
             fl_number = match.group(1)
         # Pattern: Box5_FL1 -> FL1
-        elif re.match(r'^Box\d+_FL(\d+)$', filename):
-            fl_number = re.match(r'^Box\d+_FL(\d+)$', filename).group(1)
+        elif re.match(r'^Box\d+_FL(\d+)(_.+)?$', match_name):
+            fl_number = re.match(r'^Box\d+_FL(\d+)(_.+)?$', match_name).group(1)
         # Pattern: Flight10_F1 -> unified (group all Flight10_F* together)
-        elif re.match(r'^Flight\d+[a-zA-Z]?_F(\d+)$', filename):
+        elif re.match(r'^Flight\d+[a-zA-Z]?_F(\d+)(_.+)?$', match_name):
             # Extract flight number, use 'unified' to group all segments together
             fl_number = 'unified'
             logger.debug(f"[get_files_for_processing] Flight*_F* pattern → unified: {filename}")
         # Pattern: F10_FL1 -> unified (should group with Flight10_F1)
-        elif re.match(r'^F(\d+)_FL(\d+)$', filename):
+        elif re.match(r'^F(\d+)_FL(\d+)(_.+)?$', match_name):
             # Use 'unified' to group with Flight*_F* files in same folder
             fl_number = 'unified'
             logger.debug(f"[get_files_for_processing] F*_FL* pattern → unified: {filename}")
         # Pattern: Flight12_FL3_rf or Flight6_FL1 -> FL3
-        elif re.match(r'.*_FL(\d+).*', filename):
-            fl_number = re.match(r'.*_FL(\d+).*', filename).group(1)
+        elif re.match(r'.*_FL(\d+).*', match_name):
+            fl_number = re.match(r'.*_FL(\d+).*', match_name).group(1)
         # Pattern: 9B_FL1 -> FL1
-        elif re.match(r'^\d+[A-Z]?_FL(\d+)$', filename):
-            fl_number = re.match(r'^\d+[A-Z]?_FL(\d+)$', filename).group(1)
+        elif re.match(r'^\d+[A-Z]?_FL(\d+)(_.+)?$', match_name):
+            fl_number = re.match(r'^\d+[A-Z]?_FL(\d+)(_.+)?$', match_name).group(1)
         # Pattern: FL1, FL2, FL3 -> unified (all FL files in folder belong to same flight)
-        elif re.match(r'^FL(\d+)$', filename):
+        elif re.match(r'^FL(\d+)(_.+)?$', match_name):
             # Simple FL* files are segments of the same flight, group them together
             fl_number = 'unified'
             logger.debug(f"[get_files_for_processing] FL* pattern → unified: {filename}")
         # Pattern: Full_Flight or direction files
-        elif 'Full_Flight' in filename:
+        elif 'Full_Flight' in match_name:
             fl_number = 'full'
-        elif re.match(r'^(North|South|East|West)_FL$', filename):
-            direction = re.match(r'^(North|South|East|West)_FL$', filename).group(1)
-            fl_number = direction.lower()
+        elif re.match(r'^(North|South|East|West)_FL(_.+)?$', match_name, re.IGNORECASE):
+            # Direction tiles (North_FL, East_FL_bands, etc.) are segments of
+            # the same flight, so group them together for a single mosaic.
+            fl_number = 'unified'
+            logger.debug(f"[get_files_for_processing] Direction_FL pattern → unified: {filename}")
         # Pattern: flightPath1-2_rf or fligthPath1-1_rf (note typo)
         # For hyperspectral: all segments belong together, use PATH number not segment number
-        elif re.match(r'^flig[ht]+Path(\d+)-(\d+)', filename, re.IGNORECASE):
-            match = re.match(r'^flig[ht]+Path(\d+)-(\d+)', filename, re.IGNORECASE)
+        elif re.match(r'^flig[ht]+Path(\d+)-(\d+)', match_name, re.IGNORECASE):
+            match = re.match(r'^flig[ht]+Path(\d+)-(\d+)', match_name, re.IGNORECASE)
             fl_number = match.group(1)  # Use PATH number (first digit) so all segments group together
         # Pattern: flightPath1_rf -> path number
-        elif re.match(r'^flig[ht]+Path(\d+)', filename, re.IGNORECASE):
-            match = re.match(r'^flig[ht]+Path(\d+)', filename, re.IGNORECASE)
+        elif re.match(r'^flig[ht]+Path(\d+)', match_name, re.IGNORECASE):
+            match = re.match(r'^flig[ht]+Path(\d+)', match_name, re.IGNORECASE)
             fl_number = match.group(1)
-        
+        # Pattern: Flight_12_N -> unified (named, non-FL-numbered segment of the same flight)
+        elif re.match(r'^Flight_?\d+[a-zA-Z]?_[A-Za-z]+(_.+)?$', match_name, re.IGNORECASE):
+            fl_number = 'unified'
+            logger.debug(f"[get_files_for_processing] Named Flight segment pattern → unified: {filename}")
+
         # Fallback: if no pattern matched but we have _rf file, use index
-        if fl_number is None and filename.endswith('_rf'):
+        if fl_number is None and has_rf_marker(match_name):
             # Use a counter-based approach for unrecognized _rf files
             fl_number = str(len(grouped_files) + 1)
         
