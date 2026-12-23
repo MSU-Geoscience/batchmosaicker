@@ -78,12 +78,28 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         """
         self.rename_buttonbox()
         self.add_dynamic_help_button()
+        self.add_remove_raw_checkbox()
         self.hide_dynamic_help(on_load_hide=True)
 
         self.tab_widget.removeTab(2)
         self.populate_overlapping_areas()
         self.populate_resampling_method()
         self.set_default_values()
+
+    def add_remove_raw_checkbox(self):
+        """
+        Adds the option to delete raw hyperspectral data once converted.
+        """
+        self.remove_raw_chk = QCheckBox(
+            QApplication.translate('Mosaicker', 'Remove raw data after converting to GeoTIFF'),
+            self.input_output_tab
+        )
+        self.remove_raw_chk.setToolTip(QApplication.translate(
+            'Mosaicker',
+            'Raw hyperspectral files are converted to GeoTIFF before mosaicking. '
+            'If checked, each converted raw file and its .hdr file are permanently deleted.'
+        ))
+        self.gridLayout.addWidget(self.remove_raw_chk, self.gridLayout.rowCount(), 1, 1, 3)
 
     def connect_signals_and_events(self):
         """
@@ -543,6 +559,7 @@ class Mosaicker(QDialog, Ui_BatchMosaickerDialog):
         self.params.cell_size_from_input = self.cell_size_from_input_chk.isChecked()
         self.params.overwrite = self.overwrite_chk.isChecked()
         self.params.overwrite_order = self.overwrite_order_chk.isChecked()
+        self.params.remove_raw = self.remove_raw_chk.isChecked()
         self.params.resampling_method = self.resample_cbo.itemData(
             self.resample_cbo.currentIndex()
         )

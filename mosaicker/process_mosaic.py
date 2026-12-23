@@ -38,6 +38,7 @@ import os
 from ..uas.pixel_calculator import align_rasters, aligned_path
 from ..uas.uas_utils import order_hyperspectral_folder, mosaic_files as mosaic_files_hyper
 from ..uas.mosaic_logger import get_logger
+from ..uas.raw_converter import convert_raw_data
 from ..uas.hyperspectral_detector import has_rf_marker, strip_raster_ext, get_hyperspectral_files_in_folder
 
 logger = get_logger()
@@ -172,6 +173,7 @@ class ParamStore(QObject):
         self.cell_size_from_input = True
         self.overwrite = True
         self.overwrite_order = False
+        self.remove_raw = False
         self.resampling_method = 0
         self.overlapping_area_val = 0
 
@@ -315,6 +317,23 @@ class ProcessMosaic(QObject):
 
         # self.progress.connect(self.on_update_progress)
 
+
+        # Hyperspectral mode: convert raw data first, then work on the TIFFs.
+        if not param.flight_folders.strip():
+            try:
+                convert_raw_data(
+                    param.data_folder, param.output_folder,
+                    remove_raw=param.remove_raw,
+                    progress=param.progress.emit,
+                    should_stop=lambda: STOP_RUN
+                )
+            except Exception as ex:
+                logger.error(f'[process_mosaic] Raw data conversion failed: {ex}')
+                param.progress.emit(f'Conversion to GeoTIFF failed, mosaicking not started: {ex}')
+                return
+            if STOP_RUN:
+                STOP_RUN = False
+                return
 
         if param.flight:
             # print (1, "Mosaicking by Flight started!")
@@ -1900,6 +1919,8 @@ def order_path_mission(processing_path, exclude=[], output_name=None, limit=None
                     logger.warning(f'[order_path_mission] Flight order exists but mosaic not yet built, skipping: {entry}')
                 continue
             hsi_files = get_hyperspectral_files_in_folder(flight_path)
+            # A converted flight holds both the TIFF and the raw file.
+            hsi_files = [f for f in hsi_files if f.lower().endswith(('.tif', '.tiff'))] or hsi_files
             if len(hsi_files) == 1:
                 single_flight_files.append(hsi_files[0])
             elif len(hsi_files) > 1:

@@ -29,6 +29,17 @@ def strip_raster_ext(filename):
     return filename
 
 
+RAW_EXTENSIONS = ('.img', '.dat', '.bsq', '.bil', '.bip', '.raw', '.bin')
+
+
+def raster_stem(path):
+    """Path without its raster extension (TIFF or raw)."""
+    root, ext = os.path.splitext(path)
+    if ext.lower() in RASTER_EXTENSIONS + RAW_EXTENSIONS:
+        return root
+    return path
+
+
 RF_SUFFIX_PATTERN = re.compile(r'_rf(_.+)?$', re.IGNORECASE)
 
 
@@ -81,7 +92,7 @@ def is_hyperspectral_file(filepath, min_size_gb=0.01):
     excluded_extensions = [
         '.txt', '.md', '.log', '.csv', '.xml', '.json',
         '.hdr', '.aux.xml', '.yaml', '.yml', '.ini',
-        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.vrt'
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.vrt', '.part'
     ]
 
     for ext in excluded_extensions:
@@ -374,6 +385,71 @@ def analyze_hyperspectral_structure(root_path, min_size_gb=0.01):
     }
 
 
+def select_by_priority(files):
+    """
+    Pick the files to mosaic: full flight _rf, then _rf (plus files without an
+    _rf version), then Full_Flight, then the rest.
+    :param files: File paths found in one folder
+    :type files: List
+    :return: The selected file paths
+    :rtype: List
+    """
+    full_flight_rf_files = []  # Priority 1: Full flight with _rf processing
+    rf_files = []              # Priority 2: Other _rf files
+    full_flight_files = []     # Priority 3: Full flight without _rf
+    fl_files = []              # Priority 4: FL-numbered segments
+
+    for filepath in files:
+        filename = os.path.basename(filepath)
+        match_name = strip_raster_ext(filename)
+
+        # Check if file has "full" (any case) AND has the _rf marker
+        if ('full' in match_name.lower() or 'Full_Flight' in match_name) and has_rf_marker(match_name):
+            full_flight_rf_files.append(filepath)
+        elif has_rf_marker(match_name):
+            rf_files.append(filepath)
+        elif 'Full_Flight' in match_name or 'full_flight' in match_name.lower():
+            full_flight_files.append(filepath)
+        else:
+            fl_files.append(filepath)
+    
+    # Apply priority logic with smart fallback for missing _rf files
+    if full_flight_rf_files:
+        # Priority 1: Use full_flight_rf files (most complete and processed)
+        files_to_process = full_flight_rf_files
+        logger.info(f"[get_files_for_processing] Using full_flight_rf priority: {len(full_flight_rf_files)} files")
+        print(f"Using full_flight_rf files (priority 1): {len(full_flight_rf_files)} files")
+    elif rf_files:
+        # Priority 2: Use _rf files, but also include non-_rf versions if _rf counterpart missing
+        files_to_process = rf_files.copy()
+        
+        # Check if any non-_rf files are missing their _rf counterpart
+        rf_basenames = {os.path.basename(raster_stem(f)).replace('_rf', '') for f in rf_files}
+        added_count = 0
+        for filepath in fl_files:
+            filename = os.path.basename(filepath)
+            # If this file doesn't have an _rf version, include it
+            if os.path.basename(raster_stem(filepath)) not in rf_basenames:
+                files_to_process.append(filepath)
+                added_count += 1
+                logger.debug(f"[get_files_for_processing] Adding non-_rf file (no _rf counterpart): {filename}")
+            else:
+                logger.debug(f"[get_files_for_processing] Skipping non-_rf file (has _rf version): {filename}")
+        
+        logger.info(f"[get_files_for_processing] Using _rf priority: {len(rf_files)} _rf + {added_count} non-_rf = {len(files_to_process)} total files")
+        print(f"Using _rf files (priority 2): {len(rf_files)} _rf + {added_count} non-_rf = {len(files_to_process)} total files")
+    elif full_flight_files:
+        # Priority 3: Use only Full_Flight files
+        files_to_process = full_flight_files
+        print(f"Using Full_Flight files (priority 3): {len(full_flight_files)} files")
+    else:
+        # Priority 4: Use FL-numbered and other files
+        files_to_process = fl_files
+        print(f"Using FL-numbered files (priority 4): {len(fl_files)} files")
+
+    return files_to_process
+
+
 def get_files_for_processing(folder_path, min_size_gb=0.01):
     """
     Get hyperspectral files ready for processing (ordering & mosaicking)
@@ -410,62 +486,9 @@ def get_files_for_processing(folder_path, min_size_gb=0.01):
         )
         files = tif_files
 
-    # Categorize files by type
-    full_flight_rf_files = []  # Priority 1: Full flight with _rf processing
-    rf_files = []              # Priority 2: Other _rf files
-    full_flight_files = []     # Priority 3: Full flight without _rf
-    fl_files = []              # Priority 4: FL-numbered segments
-
-    for filepath in files:
-        filename = os.path.basename(filepath)
-        match_name = strip_raster_ext(filename)
-
-        # Check if file has "full" (any case) AND has the _rf marker
-        if ('full' in match_name.lower() or 'Full_Flight' in match_name) and has_rf_marker(match_name):
-            full_flight_rf_files.append(filepath)
-        elif has_rf_marker(match_name):
-            rf_files.append(filepath)
-        elif 'Full_Flight' in match_name or 'full_flight' in match_name.lower():
-            full_flight_files.append(filepath)
-        else:
-            fl_files.append(filepath)
-    
-    # Apply priority logic with smart fallback for missing _rf files
-    if full_flight_rf_files:
-        # Priority 1: Use full_flight_rf files (most complete and processed)
-        files_to_process = full_flight_rf_files
-        logger.info(f"[get_files_for_processing] Using full_flight_rf priority: {len(full_flight_rf_files)} files")
-        print(f"Using full_flight_rf files (priority 1): {len(full_flight_rf_files)} files")
-    elif rf_files:
-        # Priority 2: Use _rf files, but also include non-_rf versions if _rf counterpart missing
-        files_to_process = rf_files.copy()
-        
-        # Check if any non-_rf files are missing their _rf counterpart
-        rf_basenames = {os.path.basename(f).replace('_rf', '') for f in rf_files}
-        added_count = 0
-        for filepath in fl_files:
-            filename = os.path.basename(filepath)
-            # If this file doesn't have an _rf version, include it
-            if filename not in rf_basenames:
-                files_to_process.append(filepath)
-                added_count += 1
-                logger.debug(f"[get_files_for_processing] Adding non-_rf file (no _rf counterpart): {filename}")
-            else:
-                logger.debug(f"[get_files_for_processing] Skipping non-_rf file (has _rf version): {filename}")
-        
-        logger.info(f"[get_files_for_processing] Using _rf priority: {len(rf_files)} _rf + {added_count} non-_rf = {len(files_to_process)} total files")
-        print(f"Using _rf files (priority 2): {len(rf_files)} _rf + {added_count} non-_rf = {len(files_to_process)} total files")
-    elif full_flight_files:
-        # Priority 3: Use only Full_Flight files
-        files_to_process = full_flight_files
-        print(f"Using Full_Flight files (priority 3): {len(full_flight_files)} files")
-    else:
-        # Priority 4: Use FL-numbered and other files
-        files_to_process = fl_files
-        print(f"Using FL-numbered files (priority 4): {len(fl_files)} files")
+    files_to_process = select_by_priority(files)
     
     grouped_files = OrderedDict()
-    
     for filepath in files_to_process:
         filename = os.path.basename(filepath)
         match_name = strip_raster_ext(filename)
